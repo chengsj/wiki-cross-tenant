@@ -127,6 +127,7 @@ def main():
     cmt_fbs = creport.get("fallbacks") or []
     cmt_imgs = creport.get("images_skipped") or []
     cmt_unsupported = creport.get("unsupported_comments") or []
+    cmt_drift = creport.get("structure_drift") or []
 
     # 回收站提醒
     has_trash = bool(m.get("dst_remap"))
@@ -235,7 +236,28 @@ def main():
 {rows}</table>
 </section>''')
 
-    # 5) 评论图片丢失
+    # 5) 文档结构不一致（锚点只走文本匹配）
+    if cmt_drift:
+        seen = set(); rows = ""
+        for d in cmt_drift:
+            src = d.get("src_doc") or ""; dst = d.get("dst_doc") or ""
+            if dst in seen: continue
+            seen.add(dst)
+            title = _esc(obj_title.get(src) or obj_title.get(dst) or "(未知)")
+            sl = _link(_wiki_url(src, m, obj_to_node, "src"))
+            tl = _link(_wiki_url(dst, m, obj_to_node, "dst"))
+            rows += (f'<tr><td class="name">{title}</td>'
+                     f'<td>{d.get("src_blocks") or 0} / {d.get("dst_blocks") or 0}</td>'
+                     f'<td>{sl}</td><td>{tl}</td></tr>\n')
+        sections.append(f'''<section>
+<h2>文档结构不一致（{len(seen)}）</h2>
+<p class="note">源/目标 block 数量不等，已跳过顺序配对，评论只按文本内容锚定。请人工核对这几篇文档的评论位置。</p>
+<table>
+<tr><th>文档名</th><th>block 数（源 / 目标）</th><th>源链接</th><th>目标链接</th></tr>
+{rows}</table>
+</section>''')
+
+    # 6) 评论图片丢失
     if cmt_imgs:
         rows = ""
         for item in cmt_imgs:
@@ -252,7 +274,7 @@ def main():
 {rows}</table>
 </section>''')
 
-    # 6) 不支持迁移的评论
+    # 7) 不支持迁移的评论
     if cmt_unsupported:
         rows = ""
         total_replies = 0

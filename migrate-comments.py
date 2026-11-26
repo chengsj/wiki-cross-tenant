@@ -196,25 +196,103 @@ def _add_comment(target_doc, body_text, profile, selection=None, block_id=None, 
 # Block 位置映射：源 block_id → 目标 block_id
 # ---------------------------------------------------------------------------
 
-def _build_block_map(src_obj, dst_obj, src_profile, dst_profile):
-    """拉源/目标 blocks，按顺序建立 src_block_id → dst_block_id 映射。"""
+def _load_blocks(src_obj, dst_obj, src_profile, dst_profile):
+    """拉源/目标文档的全部 blocks。失败返回空列表并记日志。
+
+    拉不到 blocks 只会让评论降级为全文/文本锚定，不影响评论本身迁过去，
+    所以这里不中断，但必须留下可见的 WARN。
+    """
+    src_blocks, dst_blocks = [], []
     try:
         src_blocks = api_paged(
             "GET", f"/open-apis/docx/v1/documents/{src_obj}/blocks",
             params={}, profile=src_profile, item_key="items", page_size=500,
         )
+    except LarkCliError as e:
+        log(f"  WARN 源 blocks 拉取失败 {short(src_obj, 16)}: {e}")
+    try:
         dst_blocks = api_paged(
             "GET", f"/open-apis/docx/v1/documents/{dst_obj}/blocks",
             params={}, profile=dst_profile, item_key="items", page_size=500,
         )
-    except LarkCliError:
+    except LarkCliError as e:
+        log(f"  WARN 目标 blocks 拉取失败 {short(dst_obj, 16)}: {e}")
+    return src_blocks, dst_blocks
+
+
+class _BlockIndex:
+    """block 文本索引，把 quote 锚到目标 block。
+
+    为什么不用下标配对：blocks 列表在源/目标之间不保证一一对应（未知类型可能被
+    丢弃、API 版本差异、目标端被人编辑过）。旧实现按 min(len) 逐位配对，一旦某处
+    数量或顺序错开，后面所有锚点会整体错位，而且不会报任何错 —— 评论落到错误
+    段落，比落到全文更难发现。
+    文本锚定直接匹配目标文档内容，不受顺序影响；多义时用「在源文档中是第几次
+    出现」消歧；仍无法消歧就放弃锚定，交给上层降级 —— 宁可不锚，不要锚错。
+    """
+
+    def __init__(self, blocks):
+        self.exact = {}    # 整块文本 -> [block_id]（保序）
+        self.ordered = []  # [(text, block_id)] 保序，供子串匹配与消歧
+        for b in blocks:
+            bid = b.get("block_id") or ""
+            txt = _extract_block_text(b).strip()
+            if not (bid and txt):
+                continue
+            self.exact.setdefault(txt, []).append(bid)
+            self.ordered.append((txt, bid))
+
+    def ordinal(self, quote, target_bid, exact=True):
+        """quote 在本索引里第几次命中（0-based）；target_bid 未命中返回 -1。"""
+        n = 0
+        for txt, bid in self.ordered:
+            hit = (txt == quote) if exact else (quote in txt)
+            if not hit:
+                continue
+            if bid == target_bid:
+                return n
+            n += 1
+        return -1
+
+    def resolve(self, quote, src_index=None, src_bid=""):
+        """返回 (dst_block_id, how)。how ∈ text-exact / text-contain / ""。"""
+        if not quote:
+            return "", ""
+
+        # 1) 整块文本恰好等于 quote（最常见：评论选中的就是一整段）
+        hits = self.exact.get(quote) or []
+        if len(hits) == 1:
+            return hits[0], "text-exact"
+        if len(hits) > 1:
+            n = src_index.ordinal(quote, src_bid, exact=True) if src_index else -1
+            if 0 <= n < len(hits):
+                return hits[n], "text-exact"
+            return "", ""  # 同一句话重复出现且无法判断是第几处 → 放弃
+
+        # 2) quote 只是某个块的一部分（跨行选中、选了一段中的一句）
+        cands = [bid for txt, bid in self.ordered if quote in txt]
+        if len(cands) == 1:
+            return cands[0], "text-contain"
+        if len(cands) > 1:
+            n = src_index.ordinal(quote, src_bid, exact=False) if src_index else -1
+            if 0 <= n < len(cands):
+                return cands[n], "text-contain"
+        return "", ""
+
+
+def _build_block_map(src_blocks, dst_blocks):
+    """兜底用的顺序配对映射，仅在两边 block 数量完全一致时启用。
+
+    数量不一致说明结构已经漂移，此时逐位配对必然错位，直接返回 {} 让它降级。
+    """
+    if not src_blocks or not dst_blocks or len(src_blocks) != len(dst_blocks):
         return {}
     bmap = {}
-    for i in range(min(len(src_blocks), len(dst_blocks))):
-        sb = src_blocks[i].get("block_id", "")
-        db = dst_blocks[i].get("block_id", "")
-        if sb and db:
-            bmap[sb] = db
+    for sb, db in zip(src_blocks, dst_blocks):
+        s = sb.get("block_id", "")
+        d = db.get("block_id", "")
+        if s and d:
+            bmap[s] = d
     return bmap
 
 
@@ -469,6 +547,8 @@ def _run(args, dry_run):
         "docs_with_comments": 0,
         "comments_total": 0,
         "comments_anchored": 0,
+        "comments_anchored_text": 0,   # quote 在目标文档里文本匹配成功
+        "comments_anchored_pos": 0,    # 仅在结构一致时的顺序配对兜底
         "comments_full": 0,
         "comments_fallback_full": 0,  # 锚点失败回退到全文
         "comments_failed": 0,
@@ -479,6 +559,7 @@ def _run(args, dry_run):
     failures = []
     fallbacks = []  # 锚点失败回退全文的列表
     images_skipped = []  # docx 评论迁了文本但丢了图片
+    structure_drift = []  # 源/目标 block 数量不一致（锚定只走文本，需人工复核）
 
     for idx, (src, dst, stype, dtype) in enumerate(targets, 1):
         try:
@@ -492,19 +573,24 @@ def _run(args, dry_run):
         counter["docs_with_comments"] += 1
         log(f"[{idx}/{len(targets)}] {short(src,12)}→{short(dst,12)} comments={len(comments)}")
 
-        # 对 docx 文档建立 block 位置映射
+        # 对 docx 文档建立 block 文本索引（用于把 quote 锚到目标 block）
         block_map = {}
-        src_blocks = []
+        src_blocks, dst_blocks = [], []
+        src_index = dst_index = None
         if stype in ("docx", "doc") and dtype in ("docx", "doc"):
-            block_map = _build_block_map(src, dst, src_profile, tgt_profile)
-            if block_map:
-                try:
-                    src_blocks = api_paged(
-                        "GET", f"/open-apis/docx/v1/documents/{src}/blocks",
-                        params={}, profile=src_profile, item_key="items", page_size=500,
-                    )
-                except LarkCliError:
-                    src_blocks = []
+            src_blocks, dst_blocks = _load_blocks(
+                src, dst, src_profile, tgt_profile)
+            if src_blocks:
+                src_index = _BlockIndex(src_blocks)
+            if dst_blocks:
+                dst_index = _BlockIndex(dst_blocks)
+            block_map = _build_block_map(src_blocks, dst_blocks)
+            if src_blocks and dst_blocks and len(src_blocks) != len(dst_blocks):
+                # 结构不一致：不做顺序配对，锚定只走文本；记录下来供报告人工复核
+                structure_drift.append({
+                    "src_doc": src, "dst_doc": dst,
+                    "src_blocks": len(src_blocks), "dst_blocks": len(dst_blocks),
+                })
 
         for c in comments:
             counter["comments_total"] += 1
@@ -541,13 +627,18 @@ def _run(args, dry_run):
                 if imgs:
                     comment_images.extend(imgs)
 
-            # 决定锚点：优先 block_id 精确映射
+            # 决定锚点：先按 quote 在目标文档里做文本锚定；失败才用顺序配对兜底
             target_block_id = ""
+            anchor_how = ""
             sel = None
-            if not is_whole and block_map and src_blocks:
+            if not is_whole and quote and dst_index is not None:
                 src_bid = _find_block_for_quote(quote, src_blocks, comment_id=src_cid)
-                if src_bid and src_bid in block_map:
-                    target_block_id = block_map[src_bid]
+                target_block_id, anchor_how = dst_index.resolve(
+                    quote, src_index=src_index, src_bid=src_bid)
+                if not target_block_id and src_bid and block_map:
+                    target_block_id = block_map.get(src_bid, "")
+                    if target_block_id:
+                        anchor_how = "positional"
 
             # 没找到 block_id 时退回文本匹配
             if not target_block_id and not is_whole and quote:
@@ -563,8 +654,16 @@ def _run(args, dry_run):
 
             new_cid = None
             if ok:
-                if info.get("anchor_block_id") or target_block_id:
+                if target_block_id:
                     counter["comments_anchored"] += 1
+                    if anchor_how.startswith("text"):
+                        counter["comments_anchored_text"] += 1
+                    else:
+                        counter["comments_anchored_pos"] += 1
+                elif info.get("anchor_block_id") or sel:
+                    # --selection-with-ellipsis 锚定成功（服务端按文本定位）
+                    counter["comments_anchored"] += 1
+                    counter["comments_anchored_text"] += 1
                 else:
                     counter["comments_full"] += 1
                 new_cid = info.get("comment_id")
@@ -668,6 +767,7 @@ def _run(args, dry_run):
             "fallbacks": fallbacks[:300],
             "images_skipped": images_skipped[:300],
             "unsupported_comments": unsupported[:200],
+            "structure_drift": structure_drift[:200],
         }, f, ensure_ascii=False, indent=2)
     log(f"summary: {json.dumps(counter, ensure_ascii=False)}")
     log(f"saved {out}")
