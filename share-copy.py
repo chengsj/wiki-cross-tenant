@@ -38,6 +38,10 @@ from common import (
     LarkCliError,
 )
 
+# 增量"消失节点"护栏：超过 max(下限, 已映射数 × 比例) 就中止，需显式 --allow-mass-delete
+MASS_DELETE_MIN = 5
+MASS_DELETE_RATIO = 0.2
+
 # ---------------------------------------------------------------------------
 # 源端 BFS
 # ---------------------------------------------------------------------------
@@ -54,25 +58,26 @@ def list_children(space_id, parent_token, profile):
 
 
 def bfs_source(space_id, root_node, profile):
-    """返回 [(depth, node_dict), ...]，按 BFS 顺序，根在前。"""
+    """返回 [(depth, node_dict), ...]，按 BFS 顺序，根在前。
+
+    任何一层列举失败都抛 LarkCliError，**不允许静默跳过**：
+    增量模式把「本次没扫到」等同于「源端已删除」，静默跳过会让整棵子树
+    被误判为删除，进而把目标端副本批量移进回收站、并清空 mapping。
+    确实读不到的节点，请用 --source-root 缩小迁移范围后再跑。
+    """
     out = []
     if root_node:
-        # 拿根节点本身
-        try:
-            d = api(
-                "GET",
-                "/open-apis/wiki/v2/spaces/get_node",
-                params={"token": root_node}, profile=profile,
-            )
-            root = d.get("node")
-            if root:
-                out.append((0, root))
-                queue = [(0, root)]
-            else:
-                queue = []
-        except LarkCliError as e:
-            log(f"WARN get_node root failed: {e}")
-            queue = []
+        # 拿根节点本身（失败则抛，不能当成"空知识库"）
+        d = api(
+            "GET",
+            "/open-apis/wiki/v2/spaces/get_node",
+            params={"token": root_node}, profile=profile,
+        )
+        root = d.get("node")
+        if not root:
+            raise LarkCliError("bfs-root", f"get_node 返回空 node: {root_node}")
+        out.append((0, root))
+        queue = [(0, root)]
     else:
         # 整个 space 的一级节点
         tops = list_children(space_id, None, profile)
@@ -84,11 +89,7 @@ def bfs_source(space_id, root_node, profile):
         depth, parent = queue.pop(0)
         if not parent.get("has_child"):
             continue
-        try:
-            children = list_children(space_id, parent["node_token"], profile)
-        except LarkCliError as e:
-            log(f"WARN list_children {parent.get('node_token')}: {e}")
-            continue
+        children = list_children(space_id, parent["node_token"], profile)
         for c in children:
             out.append((depth + 1, c))
             queue.append((depth + 1, c))
@@ -127,7 +128,12 @@ def remove_collaborator(node_token, member_open_id, profile):
 
 
 def read_external_access(node_token, profile):
-    """读取当前的 external_access_entity 值。"""
+    """读取当前的 external_access_entity 值。
+
+    返回 str（空串 = 字段缺失，等价于默认「不对外」）；**读取失败返回 None**。
+    调用方必须区分「未知」和「关闭」：把未知当关闭会导致恢复时把原本
+    对外开放的源文档改窄，破坏源组织自己的分享。
+    """
     try:
         res = api(
             "GET",
@@ -137,17 +143,20 @@ def read_external_access(node_token, profile):
         )
         return (res.get("permission_public") or {}).get("external_access_entity") or ""
     except LarkCliError:
-        return ""
+        return None
 
 
 def open_external_access(node_token, profile):
     """临时开启「允许内容被分享到组织外」。
 
-    返回原始值（用于恢复），空字符串表示失败。
-    仅在添加外部协作者被 1063002 拒绝时使用。
-    不碰密码、不碰链接分享范围。
+    返回用于恢复的原始值；返回 None 表示「没有改动过，无需恢复」。
+    原始值读不到时直接放弃开启：宁可让这次 copy 失败，也不去改一个
+    自己读不到的权限设置。不碰密码、不碰链接分享范围。
     """
     original = read_external_access(node_token, profile)
+    if original is None:
+        log(f"  WARN 读不到 external_access_entity，跳过临时开启: {short(node_token, 14)}")
+        return None
     try:
         api(
             "PATCH",
@@ -156,15 +165,21 @@ def open_external_access(node_token, profile):
             data={"external_access_entity": "open"},
             profile=profile,
         )
-        return original or "closed"  # 记住原始值
-    except LarkCliError:
-        return ""
+        # 字段缺失时按飞书的默认语义恢复到 closed
+        return original or "closed"
+    except LarkCliError as e:
+        log(f"  WARN 临时开启外部访问失败: {e}")
+        return None
 
 
 def restore_external_access(node_token, original_value, profile):
-    """恢复 external_access_entity 到原始值。"""
+    """恢复 external_access_entity 到原始值。返回 True=已恢复或无需恢复。
+
+    失败返回 False —— 由调用方记入 permission_risks 并在报告里暴露，
+    不再静默放过（静默的后果是源文档长期对外可见）。
+    """
     if not original_value or original_value == "open":
-        return  # 原来就是 open 的不需要恢复
+        return True  # 原来就是 open / 没改过，不需要恢复
     try:
         api(
             "PATCH",
@@ -173,8 +188,37 @@ def restore_external_access(node_token, original_value, profile):
             data={"external_access_entity": original_value},
             profile=profile,
         )
+        return True
     except LarkCliError:
-        pass
+        return False
+
+
+def _record_permission_risk(m, n, node_token, original_value):
+    """记录一篇源文档的外部分享设置没能恢复，供报告与人工复核。"""
+    risks = m.setdefault("permission_risks", [])
+    if any(r.get("node_token") == node_token for r in risks):
+        return
+    risks.append({
+        "node_token": node_token,
+        "title": n.get("title") or "",
+        "original": original_value,
+        "at": datetime.now().isoformat(timespec="seconds"),
+    })
+
+
+def _restore_or_record(m, n, node_token, original_value, profile, quiet=False):
+    """恢复源端外部分享设置；失败则留痕 + 提示手动处理。"""
+    if not original_value:
+        return True
+    if restore_external_access(node_token, original_value, profile):
+        if not quiet:
+            log(f"    外部访问已恢复")
+        return True
+    _record_permission_risk(m, n, node_token, original_value)
+    save_mapping(m)
+    log(f"    ERROR: 外部分享设置未恢复（应恢复为 {original_value}），"
+        f"已记入 permission_risks，请到源文档「...→ 权限」手动改回")
+    return False
 
 
 def sync_permissions(src_node, dst_node, src_profile, dst_profile):
@@ -381,6 +425,7 @@ def _do_trash_nodes(top_disappeared, all_disappeared_set, m, target_space, trash
     移出来到该节点的父节点下，避免把它们误带进回收站。
     """
     trashed = 0
+    trashed_subtrees = set()   # 真正回收成功的节点及其子孙
     for src_nt in top_disappeared:
         dst_nt = m["node_mapping"].get(src_nt, "")
         title = m.get("titles", {}).get(src_nt, "?")
@@ -414,12 +459,21 @@ def _do_trash_nodes(top_disappeared, all_disappeared_set, m, target_space, trash
             move_node(target_space, dst_nt, trash_token, target_profile)
             log(f"  回收: {short(title, 40)} → _迁移回收站")
             trashed += 1
+            # 只有真正回收成功的子树才允许清 mapping；失败的留着，下次增量会重试。
+            # 否则目标端旧副本还活着、mapping 已丢，下次会当成"新增"再造一份重复文档。
+            stack = [src_nt]
+            while stack:
+                cur = stack.pop()
+                trashed_subtrees.add(cur)
+                stack.extend(
+                    child for child, parent in m.get("parents", {}).items() if parent == cur
+                )
         except LarkCliError as e:
-            log(f"  回收失败: {short(title, 40)} — {e}")
+            log(f"  回收失败: {short(title, 40)} — {e}（保留 mapping，下次重试）")
         sleep_jitter(0.3)
 
-    # 从 mapping 中清理 —— 只清理真正消失的节点
-    for nt in all_disappeared_set:
+    # 从 mapping 中清理 —— 只清理真正回收成功的节点
+    for nt in all_disappeared_set & trashed_subtrees:
         m["node_mapping"].pop(nt, None)
         m["titles"].pop(nt, None)
         m["parents"].pop(nt, None)
@@ -501,7 +555,7 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
                     except LarkCliError as e2:
                         log(f"    add-collaborator retry fail: {e2}")
                 else:
-                    log(f"    open external access fail")
+                    log(f"    open external access fail（见上方 WARN）")
             else:
                 log(f"    add-collaborator warn: {e}")
 
@@ -517,8 +571,7 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
                 remove_collaborator(src_nt, target_member_id, args.source_profile)
             except LarkCliError:
                 pass
-        if original_external:
-            restore_external_access(src_nt, original_external, args.source_profile)
+        _restore_or_record(m, n, src_nt, original_external, args.source_profile)
         return False
 
     new_nt = new_node.get("node_token") or ""
@@ -532,8 +585,7 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
                 remove_collaborator(src_nt, target_member_id, args.source_profile)
             except LarkCliError:
                 pass
-        if original_external:
-            restore_external_access(src_nt, original_external, args.source_profile)
+        _restore_or_record(m, n, src_nt, original_external, args.source_profile)
         return False
 
     # bitable 等待
@@ -546,9 +598,7 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
             remove_collaborator(src_nt, target_member_id, args.source_profile)
         except LarkCliError as e:
             log(f"    remove-collaborator warn: {e}")
-    if original_external:
-        restore_external_access(src_nt, original_external, args.source_profile)
-        log(f"    外部访问已恢复")
+    _restore_or_record(m, n, src_nt, original_external, args.source_profile)
 
     # 同步权限
     sync_permissions(src_nt, new_nt, args.source_profile, args.target_profile)
@@ -601,7 +651,11 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
 def cmd_scan(args):
     os.makedirs(STATE_DIR, exist_ok=True)
     log(f"BFS source space={args.source_space} root={args.source_root or '(top)'}")
-    nodes = bfs_source(args.source_space, args.source_root, args.source_profile)
+    try:
+        nodes = bfs_source(args.source_space, args.source_root, args.source_profile)
+    except LarkCliError as e:
+        log(f"ERROR: 扫描源知识库失败，已中止: {e}")
+        return 1
     log(f"got {len(nodes)} nodes")
 
     types = {}
@@ -665,7 +719,12 @@ def cmd_run(args):
         log(f"loaded cached tree: {len(nodes)} nodes")
     else:
         log(f"BFS source space={args.source_space} root={args.source_root or '(top)'}")
-        nodes = bfs_source(args.source_space, args.source_root, args.source_profile)
+        try:
+            nodes = bfs_source(args.source_space, args.source_root, args.source_profile)
+        except LarkCliError as e:
+            log(f"ERROR: 扫描源知识库失败，已中止（目标端与 mapping 均未改动）: {e}")
+            log("       若只是个别子树读不到，用 --source-root 只迁可读的那部分。")
+            return 1
         log(f"got {len(nodes)} nodes")
         # 缓存一份
         with open(tree_path, "w", encoding="utf-8") as f:
@@ -693,6 +752,17 @@ def cmd_run(args):
         log("=== 增量模式 ===")
         new_nodes, disappeared, changed_nodes, moved_nodes = _classify_incremental(nodes, m)
         log(f"分类结果: 新增={len(new_nodes)} 消失={len(disappeared)} 变更={len(changed_nodes)} 移动={len(moved_nodes)}")
+
+        # 护栏：一次消失这么多节点，更可能是 BFS 不完整（限流/权限/网络）而不是真的删了。
+        # 误判的代价是把目标端副本批量扔进回收站并清掉 mapping，所以宁可中止。
+        mapped_total = len(m["node_mapping"])
+        mass_threshold = max(MASS_DELETE_MIN, int(mapped_total * MASS_DELETE_RATIO))
+        if disappeared and not args.allow_mass_delete and len(disappeared) > mass_threshold:
+            log(f"ERROR: 消失节点 {len(disappeared)}/{mapped_total} 超过阈值 {mass_threshold}，"
+                f"疑似源端扫描不完整")
+            log("       已中止，mapping 与目标端均未改动。")
+            log("       确认源端确实删了这么多节点，再加 --allow-mass-delete 重跑。")
+            return 1
 
         trash_token = ""
         needs_trash = len(disappeared) > 0 or len(changed_nodes) > 0
@@ -779,7 +849,7 @@ def cmd_run(args):
                         except LarkCliError as e2:
                             log(f"  add-collaborator retry fail: {e2}")
                     else:
-                        log(f"  open external access fail, copy 可能失败")
+                        log(f"  open external access fail（见上方 WARN），copy 可能失败")
                 else:
                     log(f"  add-collaborator warn: {e}")
 
@@ -797,8 +867,7 @@ def cmd_run(args):
                     remove_collaborator(nt, target_member_id, args.source_profile)
                 except LarkCliError:
                     pass
-            if original_external:
-                restore_external_access(nt, original_external, args.source_profile)
+            _restore_or_record(m, n, nt, original_external, args.source_profile)
             save_mapping(m)
             sleep_jitter(0.4)
             continue
@@ -815,8 +884,7 @@ def cmd_run(args):
                     remove_collaborator(nt, target_member_id, args.source_profile)
                 except LarkCliError:
                     pass
-            if original_external:
-                restore_external_access(nt, original_external, args.source_profile)
+            _restore_or_record(m, n, nt, original_external, args.source_profile)
             save_mapping(m)
             continue
 
@@ -836,9 +904,7 @@ def cmd_run(args):
                 remove_collaborator(nt, target_member_id, args.source_profile)
             except LarkCliError as e:
                 log(f"  remove-collaborator warn: {e}")
-        if original_external:
-            restore_external_access(nt, original_external, args.source_profile)
-            log(f"  外部访问已恢复")
+        _restore_or_record(m, n, nt, original_external, args.source_profile)
 
         # 4) 同步权限
         sync_permissions(nt, new_nt, args.source_profile, args.target_profile)
@@ -905,6 +971,12 @@ def cmd_run(args):
         log("recent failures:")
         for f in m["failures"][-10:]:
             log(f"  {f['stage']}: {short(f['title'], 40)} — {short(f['error'], 80)}")
+
+    risks = m.get("permission_risks") or []
+    if risks:
+        log(f"WARN: {len(risks)} 篇源文档的外部访问设置未能自动恢复（详见 state/report.html），请手动改回：")
+        for r in risks[-5:]:
+            log(f"  {short(r.get('title') or '?', 40)} — 应恢复为 {r.get('original')}")
     return 0
 
 
@@ -997,6 +1069,8 @@ def main():
     p.add_argument("--target-member-id", default="",
                    help="目标用户在源租户视角的 open_id（协作者方案必须）")
     p.add_argument("--use-cached-tree", action="store_true")
+    p.add_argument("--allow-mass-delete", action="store_true",
+                   help="确认源端真的批量删除了节点，跳过消失节点比例护栏")
 
     p = sub.add_parser("cleanup", help="移除残留的协作者（迁移中断后清理用）")
     p.add_argument("--source-profile", default="")

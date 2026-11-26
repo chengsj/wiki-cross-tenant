@@ -187,6 +187,7 @@ def _empty_mapping():
         "edit_times": {},       # src_node_token -> obj_edit_time (复制时快照，用于增量检测)
         "dst_remap": {},       # old_dst_token -> new_dst_token (增量re-copy后，供fix-mentions改写死链)
         "comment_id_mapping": {},  # "src_doc/src_cid" -> "dst_cid"  评论幂等
+        "permission_risks": [],    # [{node_token,title,original,at}] 源端外部分享设置未能恢复
         "stats": {},
     }
 

@@ -138,6 +138,25 @@ def main():
 
     sections = []
 
+    # 0) 源端权限未恢复（安全项，置顶）
+    perm_risks = m.get("permission_risks") or []
+    if perm_risks:
+        src_dom = m["meta"].get("source_domain") or ""
+        rows = ""
+        for r in perm_risks:
+            nt = r.get("node_token") or ""
+            url = make_url(src_dom, "wiki", nt) if (src_dom and nt) else ""
+            original = _esc(r.get("original") or "")
+            rows += (f'<tr><td class="name">{_esc(r.get("title") or "(无标题)")}</td>'
+                     f'<td><span class="tag">{original}</span></td><td>{_link(url)}</td></tr>\n')
+        sections.append(f'''<section>
+<h2>源端外部分享设置未恢复（{len(perm_risks)}）</h2>
+<p class="note">迁移时曾临时放开「允许分享到组织外」，但未能自动改回。请在源文档「... → 权限」中手动恢复为下表所列值。</p>
+<table>
+<tr><th>文档名</th><th>应恢复为</th><th>源文档</th></tr>
+{rows}</table>
+</section>''')
+
     # 1) 节点复制失败
     if copy_failures:
         rows = ""
