@@ -5,6 +5,7 @@
 
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -35,6 +36,65 @@ class LarkCliError(RuntimeError):
         self.code = code
         self.msg = msg
         self.raw = raw
+
+
+# ---------------------------------------------------------------------------
+# 重试策略
+# ---------------------------------------------------------------------------
+
+# 单次调用的最大尝试次数（含首次）。可通过环境变量临时调整，不必改代码：
+#   LARK_RETRY_MAX=1   关闭重试（调试/演练）
+#   LARK_RETRY_MAX=8   网络差时加大
+RETRY_MAX = int(os.environ.get("LARK_RETRY_MAX", "5"))
+RETRY_BASE = float(os.environ.get("LARK_RETRY_BASE", "1.0"))
+RETRY_CAP = float(os.environ.get("LARK_RETRY_CAP", "30"))
+
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH"})
+
+# lark-cli 进程级的可重试标记（非飞书业务码）
+_RETRYABLE_KINDS = frozenset({"timeout", "empty", "exit", "json"})
+# HTTP 层可重试状态码
+_RETRYABLE_HTTP = frozenset({408, 425, 429, 500, 502, 503, 504})
+# 飞书限流业务码
+_RATE_LIMIT_BIZ = frozenset({99991400, 99991401})
+
+_RATE_LIMIT_KW = (
+    "too many request", "rate limit", "frequency limit", "request limit",
+    "请求过于频繁", "限流", "频率限制",
+)
+_TRANSIENT_KW = (
+    "timeout", "timed out", "connection reset", "connection aborted",
+    "connection refused", "temporarily unavailable", "service unavailable",
+    "bad gateway", "internal error", "internal server error",
+    "gateway timeout", "try again",
+)
+
+
+def _code_int(code):
+    try:
+        return int(code)
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_rate_limited(err):
+    """限流：请求被服务端拒绝，未产生任何副作用 → 任何方法都可安全重试。"""
+    c = _code_int(err.code)
+    if c in _RATE_LIMIT_BIZ or c == 429:
+        return True
+    s = f"{err.msg}".lower()
+    return any(k in s for k in _RATE_LIMIT_KW)
+
+
+def _is_transient(err):
+    """瞬时故障：服务端可能已处理请求 → 只对幂等方法重试。"""
+    if err.code in _RETRYABLE_KINDS:
+        return True
+    c = _code_int(err.code)
+    if c is not None and (c in _RETRYABLE_HTTP or 500 <= c < 600):
+        return True
+    s = f"{err.msg}".lower()
+    return any(k in s for k in _TRANSIENT_KW)
 
 
 def _which_lark_cli():
@@ -100,8 +160,47 @@ def lark_cli(args, profile, as_user=True, timeout=60, parse_json=True):
     return data
 
 
-def api(method, path, params=None, data=None, profile=None, as_user=True, timeout=60):
-    """直接调 OpenAPI；返回 {code, data, msg}。code != 0 抛 LarkCliError。"""
+def api(method, path, params=None, data=None, profile=None, as_user=True, timeout=60, retries=None):
+    """直接调 OpenAPI；返回 {code, data, msg}。code != 0 抛 LarkCliError。
+
+    失败自动重试，但分两类处理（见 _is_rate_limited / _is_transient）：
+      - 限流（429 / 99991400 / 消息含 "too many request"）：请求被服务端拒绝、
+        未产生副作用，任何方法都能安全重试。
+      - 瞬时故障（超时 / 连接重置 / 5xx）：服务端可能已经处理了请求，
+        只对幂等方法重试。POST 一律直接抛出 —— 否则 copy 文档、创建评论、
+        插入 block 这类写操作会重复执行，产生重复副本和重复内容。
+        这类失败由上层记入 mapping.failures，下次增量运行自然续传。
+
+    retries: 最大尝试次数（含首次），None 用 RETRY_MAX。
+    """
+    m = method.upper()
+    max_attempts = RETRY_MAX if retries is None else max(1, int(retries))
+    idempotent = m in _IDEMPOTENT_METHODS
+
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            return _api_once(m, path, params=params, data=data,
+                             profile=profile, as_user=as_user, timeout=timeout)
+        except LarkCliError as err:
+            if attempt >= max_attempts:
+                raise
+            if _is_rate_limited(err):
+                pass
+            elif idempotent and _is_transient(err):
+                pass
+            else:
+                raise
+            delay = min(RETRY_CAP, RETRY_BASE * (2 ** (attempt - 1)))
+            delay *= 0.7 + random.random() * 0.6
+            log(f"WARN {m} {path} 失败 [{err.code}]，{delay:.1f}s 后重试 "
+                f"({attempt}/{max_attempts - 1}): {short(str(err.msg), 80)}")
+            time.sleep(delay)
+
+
+def _api_once(method, path, params=None, data=None, profile=None, as_user=True, timeout=60):
+    """单次调用，不做重试。"""
     args = ["api", method.upper(), path]
     if params:
         args += ["--params", json.dumps(params, ensure_ascii=False)]
