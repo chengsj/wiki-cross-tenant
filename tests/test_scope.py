@@ -306,6 +306,78 @@ def test_mutual_exclusion():
 
 
 # ---------------------------------------------------------------------------
+# 6. 祖先链补齐
+# ---------------------------------------------------------------------------
+
+@check("祖先链：返回顺序为 [顶级, …, 直接父]，不含自身")
+def test_ancestor_order():
+    use_tree({
+        "": [node("L1", has_child=True)],
+        "L1": [node("L2", parent="L1", has_child=True)],
+        "L2": [node("F", parent="L2")],
+    })
+    chain = sc.collect_ancestors(node("F", parent="L2"), "sp", "p")
+    assert [c["node_token"] for c in chain] == ["L1", "L2"], chain
+    return "L1 → L2，顶级在前"
+
+
+@check("祖先链：共同祖先只查一次（缓存生效）")
+def test_ancestor_cache():
+    use_tree({
+        "": [node("L1", has_child=True)],
+        "L1": [node("F1", parent="L1"), node("F2", parent="L1")],
+    })
+    calls = {"n": 0}
+    real_api = sc.api
+
+    def counting_api(*a, **k):
+        calls["n"] += 1
+        return real_api(*a, **k)
+
+    sc.api = counting_api
+    cache = {}
+    for tok in ("F1", "F2"):
+        sc.collect_ancestors(node(tok, parent="L1"), "sp", "p", cache)
+    assert calls["n"] == 1, f"共同祖先被查了 {calls['n']} 次，缓存没生效"
+    return "两个文件同父，只发 1 次 get_node"
+
+
+@check("祖先链：父指针成环时不死循环")
+def test_ancestor_cycle():
+    tree = {
+        "": [],
+        "A": [node("B", parent="A")],
+        "B": [node("A", parent="B")],
+    }
+    by_token = {}
+    for children in tree.values():
+        for n in children:
+            by_token[n["node_token"]] = n
+    by_token["A"] = node("A", parent="B", has_child=True)
+    by_token["B"] = node("B", parent="A", has_child=True)
+
+    sc.list_children = lambda *a, **k: []
+    sc.api = lambda method, path, params=None, profile=None, **kw: {"node": by_token[params["token"]]}
+    sc.sleep_jitter = lambda *a, **k: None
+
+    chain = sc.collect_ancestors(node("A", parent="B"), "sp", "p")
+    assert len(chain) <= 2, chain
+    return f"成环后只走出去 {len(chain)} 层就停"
+
+
+@check("祖先节点排在孩子前面（稳定排序后仍先处理）")
+def test_ancestor_ordering():
+    use_tree({"": [node("L1", has_child=True)], "L1": [node("F", parent="L1")]})
+    nodes, _ = sc.bfs_sources("sp", ["F"], "p")
+    anc = sc.collect_ancestors(node("F", parent="L1"), "sp", "p")
+    merged = [(0, a) for a in anc] + nodes
+    merged.sort(key=lambda x: x[0])
+    tokens = [n["node_token"] for _, n in merged]
+    assert tokens == ["L1", "F"], tokens
+    return "L1 先于 F，父节点一定先于孩子被 copy"
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     ok, fail = 0, 0

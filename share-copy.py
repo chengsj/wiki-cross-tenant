@@ -193,6 +193,43 @@ def root_tokens(args):
     return set(resolve_roots(args))
 
 
+def collect_ancestors(node, space_id, profile, cache=None, max_depth=20):
+    """沿 parent_node_token 向上收集祖先，返回 [顶级, …, 直接父]（不含自身）。
+
+    祖先是源端真实存在的节点（飞书 wiki 没有「文件夹」类型，目录本身也是文档），
+    所以照常 copy 即可、无损；不是为了放一个子文件而人造的占位物。
+
+    max_depth 防父指针成环（脏数据）导致死循环。
+    """
+    cache = cache if cache is not None else {}
+    chain, seen = [], {(node.get("node_token") or "")}
+    cur = node
+    for _ in range(max_depth):
+        pt = cur.get("parent_node_token") or ""
+        if not pt:
+            break
+        if pt in cache:
+            anc = cache[pt]
+        else:
+            d = api(
+                "GET",
+                "/open-apis/wiki/v2/spaces/get_node",
+                params={"token": pt}, profile=profile,
+            )
+            anc = d.get("node") or {}
+            cache[pt] = anc
+            sleep_jitter(0.1)
+        if not anc:
+            break
+        nt = anc.get("node_token") or pt
+        if nt in seen:  # 父指针成环
+            break
+        seen.add(nt)
+        chain.append(anc)
+        cur = anc
+    return list(reversed(chain))
+
+
 # ---------------------------------------------------------------------------
 # 分享 / 回收
 # ---------------------------------------------------------------------------
@@ -642,7 +679,8 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
     # 1) 找 old_dst_nt 在目标端的子节点，移到临时位置（old_dst_nt 的父节点）
     # 先找 old_dst_nt 的父节点（即这个节点在目标端应挂载的位置）
     src_parent = n.get("parent_node_token") or ""
-    if src_nt in root_tokens(args):
+    anc_mode = getattr(args, "ancestors", "copy")
+    if src_nt in root_tokens(args) and (anc_mode != "copy" or not src_parent):
         target_parent = m["meta"]["target_root_node"]
     elif src_parent and src_parent in m["node_mapping"]:
         target_parent = m["node_mapping"][src_parent]
@@ -894,6 +932,30 @@ def cmd_run(args):
                 "nodes": [{"depth": d, **n} for d, n in nodes],
             }, f, ensure_ascii=False, indent=2)
 
+    # 1.5) 补齐祖先链：选了深层文件时，目标端需要它的父目录先存在
+    ancestors_mode = getattr(args, "ancestors", "copy")
+    if roots and ancestors_mode == "copy" and listed_parents is not None:
+        by_token = {n.get("node_token"): n for _, n in nodes}
+        cache, have, extra = {}, set(by_token), []
+        for tok in roots:
+            rn = by_token.get(tok)
+            if not rn:
+                continue
+            for anc in collect_ancestors(rn, args.source_space, args.source_profile, cache):
+                at = anc.get("node_token") or ""
+                if not at or at in have or at in m["node_mapping"]:
+                    continue
+                have.add(at)
+                extra.append(anc)
+        if extra:
+            log(f"补充 {len(extra)} 个中间层祖先节点（--ancestors copy；"
+                f"不想迁它们用 --ancestors flat）")
+            for a in extra:
+                log(f"  + 祖先: {short(a.get('title') or '(untitled)', 40)} "
+                    f"({a.get('obj_type') or '?'})")
+            # depth 0 且排在前面：稳定排序会保证祖先先于它们的孩子被处理
+            nodes = [(0, a) for a in extra] + nodes
+
     # 按 depth 排序，父先于子
     nodes.sort(key=lambda x: x[0])
 
@@ -982,7 +1044,7 @@ def cmd_run(args):
 
         # 父节点映射
         target_parent = ""
-        if nt in root_tokens(args):
+        if nt in root_tokens(args) and (ancestors_mode != "copy" or not psrc):
             target_parent = m["meta"]["target_root_node"]
         elif psrc and psrc in m["node_mapping"]:
             target_parent = m["node_mapping"][psrc]
@@ -1235,6 +1297,9 @@ def main():
     p.add_argument("--source-root", default="", help="单个起点（node_token，目录或文件）")
     p.add_argument("--source-roots", action="append", default=None, metavar="LIST",
                    help="多个起点：a,b,c 或 @file（一行一个，# 注释）；与 --source-root 互斥")
+    p.add_argument("--ancestors", choices=["copy", "flat"], default="copy",
+                   help="选了深层节点时怎么处理祖先：copy=连同祖先一起迁（默认，保留层级）；"
+                        "flat=只迁选中的，挂到 --target-root 下")
     p.add_argument("--target-root", default="", help="目标侧挂载父节点；空=顶级")
     p.add_argument("--source-domain", default="")
     p.add_argument("--target-domain", default="")

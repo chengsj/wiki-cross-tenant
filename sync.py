@@ -49,6 +49,8 @@ def main():
     ap.add_argument("--source-roots", action="append", default=None, metavar="LIST",
                     help="多个起点：a,b,c 或 @file；与 --source-root 互斥")
     ap.add_argument("--target-root", default="")
+    ap.add_argument("--ancestors", choices=["copy", "flat"], default="copy",
+                    help="深层节点的祖先处理：copy=一起迁（默认）；flat=挂到 target-root")
     ap.add_argument("--source-domain", default="")
     ap.add_argument("--target-domain", default="")
     ap.add_argument("--target-member-id", default="")
@@ -71,6 +73,8 @@ def main():
         copy_cmd += ["--source-roots", item]
     if args.target_root:
         copy_cmd += ["--target-root", args.target_root]
+    if args.ancestors and args.ancestors != "copy":
+        copy_cmd += ["--ancestors", args.ancestors]
     if args.source_domain:
         copy_cmd += ["--source-domain", args.source_domain]
     if args.target_domain:
