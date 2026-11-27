@@ -46,6 +46,8 @@ def main():
     ap.add_argument("--source-space", required=True)
     ap.add_argument("--target-space", required=True)
     ap.add_argument("--source-root", default="")
+    ap.add_argument("--source-roots", action="append", default=None, metavar="LIST",
+                    help="多个起点：a,b,c 或 @file；与 --source-root 互斥")
     ap.add_argument("--target-root", default="")
     ap.add_argument("--source-domain", default="")
     ap.add_argument("--target-domain", default="")
@@ -65,6 +67,8 @@ def main():
     ]
     if args.source_root:
         copy_cmd += ["--source-root", args.source_root]
+    for item in (args.source_roots or []):
+        copy_cmd += ["--source-roots", item]
     if args.target_root:
         copy_cmd += ["--target-root", args.target_root]
     if args.source_domain:

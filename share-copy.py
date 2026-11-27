@@ -57,44 +57,140 @@ def list_children(space_id, parent_token, profile):
     )
 
 
-def bfs_source(space_id, root_node, profile):
-    """返回 [(depth, node_dict), ...]，按 BFS 顺序，根在前。
+ROOT_SENTINEL = ""  # parent_node_token 为空 = 挂在 space 顶级，用它当哨兵
 
-    任何一层列举失败都抛 LarkCliError，**不允许静默跳过**：
-    增量模式把「本次没扫到」等同于「源端已删除」，静默跳过会让整棵子树
-    被误判为删除，进而把目标端副本批量移进回收站、并清空 mapping。
-    确实读不到的节点，请用 --source-root 缩小迁移范围后再跑。
+
+def bfs_sources(space_id, roots, profile):
+    """从若干起点 BFS，返回 (nodes, listed_parents)。
+
+    nodes: [(depth, node_dict), ...]，根在前
+    listed_parents: 本次**成功列举过子节点**的父节点集合。
+      - 枚举 space 顶级时加入哨兵 ROOT_SENTINEL
+      - 只有真正调用过 list_children 并成功返回的父节点才加入；
+        has_child=false 的节点**不加入**（没有列举过，不能据此判定子节点消失）
+
+    这个集合是「消失判定」的唯一依据：父节点列举成功而子节点不在结果里，
+    才算真删除；父节点本轮没扫到，只能算「范围外」。
+    详见 docs/design-selection.md 第 4 节。
+
+    任何一层列举失败都抛 LarkCliError，**不允许静默跳过**——静默跳过会让
+    「读不到」被误当成「已删除」。
     """
-    out = []
-    if root_node:
-        # 拿根节点本身（失败则抛，不能当成"空知识库"）
-        d = api(
-            "GET",
-            "/open-apis/wiki/v2/spaces/get_node",
-            params={"token": root_node}, profile=profile,
-        )
-        root = d.get("node")
-        if not root:
-            raise LarkCliError("bfs-root", f"get_node 返回空 node: {root_node}")
-        out.append((0, root))
-        queue = [(0, root)]
-    else:
+    out, listed, seen = [], set(), set()
+    queue = []
+
+    if not roots:
         # 整个 space 的一级节点
         tops = list_children(space_id, None, profile)
+        listed.add(ROOT_SENTINEL)
         for n in tops:
+            nt = n.get("node_token") or ""
+            if not nt or nt in seen:
+                continue
+            seen.add(nt)
             out.append((0, n))
-        queue = [(0, n) for n in tops]
+            queue.append((0, n))
+    else:
+        for tok in roots:
+            tok = (tok or "").strip()
+            if not tok:
+                continue
+            d = api(
+                "GET",
+                "/open-apis/wiki/v2/spaces/get_node",
+                params={"token": tok}, profile=profile,
+            )
+            root = d.get("node")
+            if not root:
+                raise LarkCliError("bfs-root", f"get_node 返回空 node: {tok}")
+            nt = root.get("node_token") or tok
+            if nt in seen:
+                continue
+            seen.add(nt)
+            out.append((0, root))
+            queue.append((0, root))
 
     while queue:
         depth, parent = queue.pop(0)
+        pt = parent.get("node_token") or ""
         if not parent.get("has_child"):
             continue
-        children = list_children(space_id, parent["node_token"], profile)
+        children = list_children(space_id, pt, profile)
+        listed.add(pt)  # 只有列举成功才记账
         for c in children:
+            ct = c.get("node_token") or ""
+            if not ct or ct in seen:
+                continue
+            seen.add(ct)
             out.append((depth + 1, c))
             queue.append((depth + 1, c))
         sleep_jitter(0.2)
+    return out, listed
+
+
+def bfs_source(space_id, root_node, profile):
+    """兼容旧签名：只要 nodes。新代码请用 bfs_sources。"""
+    nodes, _ = bfs_sources(space_id, [root_node] if root_node else [], profile)
+    return nodes
+
+
+# ---------------------------------------------------------------------------
+# 同步范围（selection）解析
+# ---------------------------------------------------------------------------
+
+def _read_token_file(path):
+    if not os.path.exists(path):
+        raise LarkCliError("args", f"节点清单文件不存在: {path}")
+    items = []
+    with open(path, "r", encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                items.append(line)
+    return items
+
+
+def _split_tokens(value):
+    """支持 "a,b,c"、每段都可以是 "@file"（一行一个 token，# 开头为注释）。"""
+    value = (value or "").strip()
+    if not value:
+        return []
+    out = []
+    for part in value.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part.startswith("@"):
+            out.extend(_read_token_file(part[1:]))
+        else:
+            out.append(part)
     return out
+
+
+def resolve_roots(args):
+    """从 --source-root / --source-roots 解析起点列表（去重、保序）。"""
+    raw = []
+    single = getattr(args, "source_root", "") or ""
+    if single:
+        raw.append(single)
+    for item in (getattr(args, "source_roots", None) or []):
+        raw.extend(_split_tokens(item))
+    out, seen = [], set()
+    for t in raw:
+        t = (t or "").strip()
+        if not t or t in seen:
+            continue
+        seen.add(t)
+        out.append(t)
+    return out
+
+
+def root_tokens(args):
+    """统一取起点集合：优先用 cmd_run 预先解析好塞进 args 的，兜底自己算。"""
+    cached = getattr(args, "root_tokens", None)
+    if cached is not None:
+        return cached
+    return set(resolve_roots(args))
 
 
 # ---------------------------------------------------------------------------
@@ -363,14 +459,27 @@ def _list_target_children(space_id, parent_token, profile):
         return []
 
 
-def _classify_incremental(nodes, m):
-    """对比新 BFS 和 mapping，分类出 new / disappeared / changed / moved。
+MISSING_PARENT = object()  # 区分「父节点字段缺失」与「父节点为空（挂在顶级）」
 
-    返回 (new_nodes, disappeared_src_nodes, changed_nodes, moved_nodes):
-      new_nodes: [(depth, node_dict), ...]  — 不在 mapping 中的
-      disappeared: [src_node_token, ...]    — 在 mapping 中但不在新 BFS 中
-      changed: [(depth, node_dict), ...]    — 在 mapping 中且 edit_time 变了
-      moved: [(depth, node_dict), ...]      — 在 mapping 中但 parent 变了（位置变了）
+
+def _classify_scoped(nodes, listed_parents, m):
+    """按「父节点是否列举成功」把 mapping 里的节点分成三态。
+
+    返回 (new_nodes, deleted, out_of_scope, changed, moved, judged_total)
+
+      new_nodes     [(depth, node_dict), ...]  不在 mapping 里的
+      deleted       [src_node_token, ...]      父节点列举成功、却不在结果里 → 真删除
+      out_of_scope  [src_node_token, ...]      父节点本轮没扫 → 范围外，**绝不能删**
+      changed       [(depth, node_dict), ...]  edit_time 变了
+      moved         [(depth, node_dict), ...]  parent 变了
+      judged_total  int  本次真正做出判断的节点数（护栏比例的分母）
+
+    listed_parents 为 None 表示「未知」（如 --use-cached-tree 用缓存树），
+    此时一律不判删除 —— 宁可漏判，不可误删。
+
+    旧实现是全局差集 mapping - 本轮BFS，隐含「BFS 结果 = 全集」；一旦按选择
+    同步（或只是换个 --source-root），范围外的历史节点会被整批误判为删除。
+    详见 docs/design-selection.md 第 4 节。
     """
     current_src_nodes = set()
     new_nodes = []
@@ -397,13 +506,43 @@ def _classify_incremental(nodes, m):
             if old_parent != new_parent:
                 moved_nodes.append((depth, n))
 
-    # 消失的节点：在 mapping 中但不在当前 BFS 中
-    disappeared = []
-    for src_nt in m["node_mapping"]:
-        if src_nt not in current_src_nodes:
-            disappeared.append(src_nt)
+    in_scope_alive = sum(1 for nt in current_src_nodes if nt in m["node_mapping"])
+    deleted, out_of_scope = [], []
 
-    return new_nodes, disappeared, changed_nodes, moved_nodes
+    for src_nt in m["node_mapping"]:
+        if src_nt in current_src_nodes:
+            continue
+        parent = m.get("parents", {}).get(src_nt, MISSING_PARENT)
+        if parent is MISSING_PARENT:
+            # 老 mapping 没记父节点 → 无从判断，保守归入范围外
+            out_of_scope.append(src_nt)
+        elif listed_parents is None:
+            out_of_scope.append(src_nt)
+        elif parent in listed_parents:
+            deleted.append(src_nt)
+        else:
+            out_of_scope.append(src_nt)
+
+    # 传递闭包：父节点被判删除时，它的子孙一定也跟着没了（源端父节点都不存在，
+    # 不可能再列出子节点）。这类节点没有「列举证据」，但必须跟着父节点一起回收，
+    # 否则 _do_trash_nodes 会把它们当「还活着」搬出父节点、留在目标端成为孤儿副本。
+    if deleted:
+        deleted_set = set(deleted)
+        grew = True
+        while grew:
+            grew = False
+            for nt in m["node_mapping"]:
+                if nt in current_src_nodes or nt in deleted_set:
+                    continue
+                if m.get("parents", {}).get(nt) in deleted_set:
+                    deleted_set.add(nt)
+                    grew = True
+        if len(deleted_set) > len(deleted):
+            deleted = list(deleted_set)
+            out_of_scope = [nt for nt in out_of_scope if nt not in deleted_set]
+
+    judged_total = in_scope_alive + len(deleted)
+    return new_nodes, deleted, out_of_scope, changed_nodes, moved_nodes, judged_total
 
 
 def _find_top_level_disappeared(disappeared, m):
@@ -503,7 +642,7 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
     # 1) 找 old_dst_nt 在目标端的子节点，移到临时位置（old_dst_nt 的父节点）
     # 先找 old_dst_nt 的父节点（即这个节点在目标端应挂载的位置）
     src_parent = n.get("parent_node_token") or ""
-    if src_nt == (args.source_root or ""):
+    if src_nt in root_tokens(args):
         target_parent = m["meta"]["target_root_node"]
     elif src_parent and src_parent in m["node_mapping"]:
         target_parent = m["node_mapping"][src_parent]
@@ -650,13 +789,20 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
 
 def cmd_scan(args):
     os.makedirs(STATE_DIR, exist_ok=True)
-    log(f"BFS source space={args.source_space} root={args.source_root or '(top)'}")
     try:
-        nodes = bfs_source(args.source_space, args.source_root, args.source_profile)
+        roots = resolve_roots(args)
+    except LarkCliError as e:
+        log(f"ERROR: 解析节点清单失败: {e}")
+        return 2
+    args.root_tokens = set(roots)
+    desc = f"{len(roots)} 个起点" if roots else "(top)"
+    log(f"BFS source space={args.source_space} roots={desc}")
+    try:
+        nodes, listed_parents = bfs_sources(args.source_space, roots, args.source_profile)
     except LarkCliError as e:
         log(f"ERROR: 扫描源知识库失败，已中止: {e}")
         return 1
-    log(f"got {len(nodes)} nodes")
+    log(f"got {len(nodes)} nodes, listed_parents={len(listed_parents)}")
 
     types = {}
     for _, n in nodes:
@@ -669,7 +815,7 @@ def cmd_scan(args):
     payload = {
         "scanned_at": datetime.now().isoformat(timespec="seconds"),
         "source_space_id": args.source_space,
-        "source_root": args.source_root,
+        "source_roots": roots,
         "count": len(nodes),
         "nodes": [
             {"depth": d, **{k: n.get(k) for k in (
@@ -695,6 +841,14 @@ def cmd_run(args):
     os.makedirs(STATE_DIR, exist_ok=True)
     m = load_mapping()
 
+    # 同步范围先解析出来：meta 要用，BFS 也要用，_do_update_node 里判「是不是起点」也要用
+    try:
+        roots = resolve_roots(args)
+    except LarkCliError as e:
+        log(f"ERROR: 解析节点清单失败: {e}")
+        return 2
+    args.root_tokens = set(roots)
+
     # 写入 / 覆盖 meta
     meta = m["meta"]
     meta.update({
@@ -702,7 +856,8 @@ def cmd_run(args):
         "target_profile": args.target_profile,
         "source_space_id": args.source_space,
         "target_space_id": args.target_space,
-        "source_root_node": args.source_root or "",
+        "source_root_node": roots[0] if len(roots) == 1 else "",
+        "source_root_nodes": roots,
         "target_root_node": args.target_root or "",
         "source_domain": args.source_domain or meta.get("source_domain", ""),
         "target_domain": args.target_domain or meta.get("target_domain", ""),
@@ -712,26 +867,29 @@ def cmd_run(args):
 
     # 1. BFS 源
     tree_path = os.path.join(STATE_DIR, "source-tree.json")
+    listed_parents = None
     if args.use_cached_tree and os.path.exists(tree_path):
         with open(tree_path, "r", encoding="utf-8") as f:
             tree = json.load(f)
         nodes = [(n["depth"], n) for n in tree["nodes"]]
         log(f"loaded cached tree: {len(nodes)} nodes")
+        log("WARN: 使用缓存树，本轮不做消失判定（无 listed_parents），范围外的节点一律保留")
     else:
-        log(f"BFS source space={args.source_space} root={args.source_root or '(top)'}")
+        desc = f"{len(roots)} 个起点" if roots else "(top)"
+        log(f"BFS source space={args.source_space} roots={desc}")
         try:
-            nodes = bfs_source(args.source_space, args.source_root, args.source_profile)
+            nodes, listed_parents = bfs_sources(args.source_space, roots, args.source_profile)
         except LarkCliError as e:
             log(f"ERROR: 扫描源知识库失败，已中止（目标端与 mapping 均未改动）: {e}")
-            log("       若只是个别子树读不到，用 --source-root 只迁可读的那部分。")
+            log("       若只是个别子树读不到，用 --source-root 或 --source-roots 只迁可读的那部分。")
             return 1
-        log(f"got {len(nodes)} nodes")
+        log(f"got {len(nodes)} nodes, listed_parents={len(listed_parents)}")
         # 缓存一份
         with open(tree_path, "w", encoding="utf-8") as f:
             json.dump({
                 "scanned_at": datetime.now().isoformat(timespec="seconds"),
                 "source_space_id": args.source_space,
-                "source_root": args.source_root,
+                "source_roots": roots,
                 "count": len(nodes),
                 "nodes": [{"depth": d, **n} for d, n in nodes],
             }, f, ensure_ascii=False, indent=2)
@@ -750,22 +908,30 @@ def cmd_run(args):
     is_incremental = len(m.get("node_mapping", {})) > 0
     if is_incremental:
         log("=== 增量模式 ===")
-        new_nodes, disappeared, changed_nodes, moved_nodes = _classify_incremental(nodes, m)
-        log(f"分类结果: 新增={len(new_nodes)} 消失={len(disappeared)} 变更={len(changed_nodes)} 移动={len(moved_nodes)}")
+        (new_nodes, deleted, out_of_scope,
+         changed_nodes, moved_nodes, judged_total) = _classify_scoped(nodes, listed_parents, m)
+        log(f"分类结果: 新增={len(new_nodes)} 消失={len(deleted)} 范围外={len(out_of_scope)} "
+            f"变更={len(changed_nodes)} 移动={len(moved_nodes)}")
+        if out_of_scope:
+            log(f"范围外 {len(out_of_scope)} 个节点保持不动（父节点本轮未扫描，不据此判删除）")
 
         # 护栏：一次消失这么多节点，更可能是 BFS 不完整（限流/权限/网络）而不是真的删了。
         # 误判的代价是把目标端副本批量扔进回收站并清掉 mapping，所以宁可中止。
-        mapped_total = len(m["node_mapping"])
-        mass_threshold = max(MASS_DELETE_MIN, int(mapped_total * MASS_DELETE_RATIO))
-        if disappeared and not args.allow_mass_delete and len(disappeared) > mass_threshold:
-            log(f"ERROR: 消失节点 {len(disappeared)}/{mapped_total} 超过阈值 {mass_threshold}，"
+        # 分母用 judged_total（本轮真正判断过的节点数）而不是 mapping 总数：
+        # 按选择同步时 mapping 会远大于本轮范围，用总数当分母会把正常删除误拦成「异常」。
+        mass_threshold = max(MASS_DELETE_MIN, int(judged_total * MASS_DELETE_RATIO))
+        if deleted and not args.allow_mass_delete and len(deleted) > mass_threshold:
+            log(f"ERROR: 消失节点 {len(deleted)}/{judged_total} 超过阈值 {mass_threshold}，"
                 f"疑似源端扫描不完整")
             log("       已中止，mapping 与目标端均未改动。")
             log("       确认源端确实删了这么多节点，再加 --allow-mass-delete 重跑。")
             return 1
+        if deleted and judged_total and len(deleted) == judged_total:
+            log(f"WARN: 本轮范围内 {judged_total} 个节点全部消失，请确认源端确实如此"
+                f"（已回收的副本仍在 _迁移回收站，可手动恢复）")
 
         trash_token = ""
-        needs_trash = len(disappeared) > 0 or len(changed_nodes) > 0
+        needs_trash = len(deleted) > 0 or len(changed_nodes) > 0
 
         if needs_trash:
             target_root = m["meta"]["target_root_node"] or ""
@@ -776,11 +942,11 @@ def cmd_run(args):
                 log("ERROR: 无法创建回收站节点，中止增量")
                 return 1
 
-        # --- 1. 处理消失节点 ---
-        if disappeared:
-            top_disappeared = _find_top_level_disappeared(disappeared, m)
-            all_disappeared_set = set(disappeared)
-            log(f"消失节点: 共 {len(disappeared)} 个，顶层 {len(top_disappeared)} 个")
+        # --- 1. 处理消失节点（只有 deleted 会进这里，范围外的一律不动）---
+        if deleted:
+            top_disappeared = _find_top_level_disappeared(deleted, m)
+            all_disappeared_set = set(deleted)
+            log(f"消失节点: 共 {len(deleted)} 个，顶层 {len(top_disappeared)} 个")
             trashed = _do_trash_nodes(top_disappeared, all_disappeared_set, m, args.target_space, trash_token, args.target_profile)
             log(f"已回收 {trashed} 个顶层节点")
             save_mapping(m)
@@ -816,7 +982,7 @@ def cmd_run(args):
 
         # 父节点映射
         target_parent = ""
-        if nt == args.source_root:
+        if nt in root_tokens(args):
             target_parent = m["meta"]["target_root_node"]
         elif psrc and psrc in m["node_mapping"]:
             target_parent = m["node_mapping"][psrc]
@@ -935,7 +1101,7 @@ def cmd_run(args):
                     continue
                 if new_parent_src and new_parent_src in m["node_mapping"]:
                     new_parent_dst = m["node_mapping"][new_parent_src]
-                elif not new_parent_src or src_nt == (args.source_root or ""):
+                elif not new_parent_src or src_nt in root_tokens(args):
                     new_parent_dst = m["meta"]["target_root_node"]
                 else:
                     log(f"  移动跳过: {title} (新父节点 {new_parent_src[:8]} 不在 mapping)")
@@ -964,7 +1130,9 @@ def cmd_run(args):
                 sleep_jitter(0.4)
             log(f"更新完成: {updated}/{len(changed_nodes)}")
 
-        log(f"增量完成. new_copied={done_cnt} disappeared={len(disappeared)} changed={len(changed_nodes)} moved={len(moved_nodes)} skipped={skipped_cnt}")
+        log(f"增量完成. new_copied={done_cnt} deleted={len(deleted)} "
+            f"out_of_scope={len(out_of_scope)} changed={len(changed_nodes)} "
+            f"moved={len(moved_nodes)} skipped={skipped_cnt}")
     else:
         log(f"done. copied={done_cnt} resumed_skip={skipped_cnt} failures={len(m['failures'])}")
     if m["failures"]:
@@ -1056,13 +1224,17 @@ def main():
     p.add_argument("--source-profile", required=True)
     p.add_argument("--source-space", required=True)
     p.add_argument("--source-root", default="", help="只扫某个子树（node_token）")
+    p.add_argument("--source-roots", action="append", default=None, metavar="LIST",
+                   help="多个起点：a,b,c 或 @file（一行一个，# 注释）")
 
     p = sub.add_parser("run", help="添加协作者 + 跨租户 copy + 移除协作者")
     p.add_argument("--source-profile", required=True)
     p.add_argument("--target-profile", required=True)
     p.add_argument("--source-space", required=True)
     p.add_argument("--target-space", required=True)
-    p.add_argument("--source-root", default="")
+    p.add_argument("--source-root", default="", help="单个起点（node_token，目录或文件）")
+    p.add_argument("--source-roots", action="append", default=None, metavar="LIST",
+                   help="多个起点：a,b,c 或 @file（一行一个，# 注释）；与 --source-root 互斥")
     p.add_argument("--target-root", default="", help="目标侧挂载父节点；空=顶级")
     p.add_argument("--source-domain", default="")
     p.add_argument("--target-domain", default="")
@@ -1081,6 +1253,11 @@ def main():
     if not args.cmd:
         ap.print_help()
         return 1
+
+    # --source-root 与 --source-roots 互斥：同时给会让「起点到底是谁」变得含糊
+    if getattr(args, "source_root", "") and (getattr(args, "source_roots", None) or None):
+        log("ERROR: --source-root 与 --source-roots 不能同时使用，请只保留一个")
+        return 2
 
     return {
         "scan": cmd_scan,

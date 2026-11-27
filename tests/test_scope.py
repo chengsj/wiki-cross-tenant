@@ -1,0 +1,329 @@
+"""同步范围判定（三态）回归测试。
+
+不依赖 pytest，直接跑：
+    python tests/test_scope.py
+
+覆盖的核心缺陷（见 docs/design-selection.md 第 1.2 节）：
+换 --source-root 重跑时，旧实现把「本轮没扫到」当成「源端已删除」，
+会把上一轮迁好的副本整批移进回收站并清空 mapping。
+"""
+import importlib.util
+import os
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+spec = importlib.util.spec_from_file_location("sc", os.path.join(ROOT, "share-copy.py"))
+sc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sc)
+
+from common import LarkCliError, _empty_mapping
+
+
+# ---------------------------------------------------------------------------
+# 测试夹具：用一棵内存树模拟源知识库
+# ---------------------------------------------------------------------------
+
+def node(nt, parent="", has_child=False, edit="100", otype="docx", title=None):
+    return {
+        "node_token": nt,
+        "obj_token": "obj-" + nt,
+        "obj_type": otype,
+        "title": title or ("t-" + nt),
+        "parent_node_token": parent,
+        "has_child": has_child,
+        "obj_edit_time": edit,
+    }
+
+
+def use_tree(tree):
+    """tree: {"" | parent_token: [child_node, ...]}，装到 sc 上。"""
+    by_token = {}
+    for children in tree.values():
+        for n in children:
+            by_token[n["node_token"]] = n
+
+    def fake_list_children(space_id, parent_token, profile):
+        key = parent_token or ""
+        if key not in tree:
+            raise LarkCliError(404, f"list_children failed for {key or '(top)'}")
+        return list(tree[key])
+
+    def fake_api(method, path, params=None, profile=None, **kw):
+        tok = (params or {}).get("token")
+        if tok not in by_token:
+            raise LarkCliError(131002, f"node not found: {tok}")
+        return {"node": by_token[tok]}
+
+    sc.list_children = fake_list_children
+    sc.api = fake_api
+    sc.sleep_jitter = lambda *_a, **_k: None
+
+
+def mapping_of(pairs):
+    """pairs: [(node_token, parent_token), ...] → 填好的 mapping。"""
+    m = _empty_mapping()
+    for nt, parent in pairs:
+        m["node_mapping"][nt] = "dst-" + nt
+        m["parents"][nt] = parent
+        m["titles"][nt] = "t-" + nt
+        m["edit_times"][nt] = "100"
+    return m
+
+
+def classify(nodes, listed, m):
+    return sc._classify_scoped(nodes, listed, m)
+
+
+CHECKS = []
+
+
+def check(name):
+    def deco(fn):
+        CHECKS.append((name, fn))
+        return fn
+    return deco
+
+
+# ---------------------------------------------------------------------------
+# 1. 核心回归：换起点不误删
+# ---------------------------------------------------------------------------
+
+@check("换 --source-root（A→B）不会误删上一轮迁好的 A 子树")
+def test_switch_root_no_delete():
+    # 源端：A 下有三个节点，B 是另一个独立节点
+    use_tree({
+        "": [node("A", has_child=True), node("B", title="B 文件")],
+        "A": [node("A1", parent="A"), node("A2", parent="A")],
+    })
+    m = mapping_of([("A", ""), ("A1", "A"), ("A2", "A")])
+
+    # 本轮只从 B 开始扫
+    nodes, listed = sc.bfs_sources("sp", ["B"], "p")
+    new, deleted, out, changed, moved, judged = classify(nodes, listed, m)
+
+    assert [n["node_token"] for _, n in nodes] == ["B"], nodes
+    assert deleted == [], f"范围外的节点被误判为删除: {deleted}"
+    assert set(out) == {"A", "A1", "A2"}, out
+    assert judged == 0, f"本轮范围内没有已迁节点，judged 应为 0: {judged}"
+
+    # 对照：旧实现（全局差集）会把这 3 个全判成删除
+    old_style = [nt for nt in m["node_mapping"] if nt not in {n["node_token"] for _, n in nodes}]
+    assert set(old_style) == {"A", "A1", "A2"}
+    return f"3 个范围外节点保持不动（旧实现会误删 {len(old_style)} 个）"
+
+
+@check("选择目录同步时，未选中的平级目录不受影响")
+def test_partial_scope_siblings():
+    use_tree({
+        "": [node("docs1", has_child=True), node("docs2", has_child=True)],
+        "docs1": [node("d1a", parent="docs1")],
+        "docs2": [node("d2a", parent="docs2")],
+    })
+    m = mapping_of([("docs1", ""), ("d1a", "docs1"), ("docs2", ""), ("d2a", "docs2")])
+
+    nodes, listed = sc.bfs_sources("sp", ["docs1"], "p")
+    new, deleted, out, changed, moved, judged = classify(nodes, listed, m)
+
+    assert deleted == [], deleted
+    assert set(out) == {"docs2", "d2a"}, out
+    assert judged == 2, judged  # docs1 + d1a 在范围内
+    return "docs2 子树归入范围外，不删；范围内 2 个节点判定为存活"
+
+
+# ---------------------------------------------------------------------------
+# 2. 真删除仍然要能判出来
+# ---------------------------------------------------------------------------
+
+@check("父节点列举成功、子节点不在结果里 → 判真删除")
+def test_real_delete_detected():
+    use_tree({
+        "": [node("P", has_child=True)],
+        "P": [node("Q", parent="P")],  # 源端只剩 Q，R 被删了
+    })
+    m = mapping_of([("P", ""), ("Q", "P"), ("R", "P")])
+
+    nodes, listed = sc.bfs_sources("sp", [], "p")
+    new, deleted, out, changed, moved, judged = classify(nodes, listed, m)
+
+    assert deleted == ["R"], deleted
+    assert out == [], out
+    assert judged == 3, judged
+    return "R 判为真删除，Q 存活，judged=3"
+
+
+@check("整个子树被删：父被判删除后，子节点跟着走（顶层收敛）")
+def test_whole_subtree_deleted():
+    use_tree({"": []})  # 顶级空了
+    m = mapping_of([("A", ""), ("A1", "A")])
+
+    nodes, listed = sc.bfs_sources("sp", [], "p")
+    new, deleted, out, changed, moved, judged = classify(nodes, listed, m)
+    tops = sc._find_top_level_disappeared(deleted, m)
+
+    assert set(deleted) == {"A", "A1"}, deleted
+    assert tops == ["A"], tops
+    return "两个都判删除，顶层收敛到 A 一个"
+
+
+# ---------------------------------------------------------------------------
+# 3. 保守边界：不确定的一律不删
+# ---------------------------------------------------------------------------
+
+@check("老 mapping 缺 parents 字段 → 归入范围外，不删")
+def test_missing_parent_field():
+    use_tree({"": []})
+    m = _empty_mapping()
+    m["node_mapping"]["X"] = "dst-X"   # 故意不写 parents
+
+    nodes, listed = sc.bfs_sources("sp", [], "p")
+    new, deleted, out, changed, moved, judged = classify(nodes, listed, m)
+
+    assert deleted == []
+    assert out == ["X"]
+    return "字段缺失时保守不删"
+
+
+@check("listed_parents=None（缓存树）→ 一律不判删除")
+def test_cached_tree_no_delete():
+    use_tree({"": []})
+    m = mapping_of([("A", "")])
+
+    nodes, listed = sc.bfs_sources("sp", [], "p")
+    new, deleted, out, changed, moved, judged = classify(nodes, None, m)
+
+    assert deleted == [], deleted
+    assert out == ["A"]
+    return "缓存树模式下不做删除判定"
+
+
+@check("has_child=false 的父节点不记账 → 其子节点不会被误删")
+def test_stale_has_child():
+    # 父节点 P 报 has_child=false，但 mapping 里记着它有子节点 Q
+    use_tree({"": [node("P", has_child=False)], "P": [node("Q", parent="P")]})
+    m = mapping_of([("P", ""), ("Q", "P")])
+
+    nodes, listed = sc.bfs_sources("sp", [], "p")
+    new, deleted, out, changed, moved, judged = classify(nodes, listed, m)
+
+    assert listed == {sc.ROOT_SENTINEL}, listed
+    assert "P" not in listed, "has_child=false 的父节点不该进 listed"
+    assert deleted == [], "没列举过就不该判删除"
+    assert out == ["Q"], out
+    return "has_child 与实际不符时，宁可不判"
+
+
+@check("父节点列举失败 → 抛异常，不静默跳过")
+def test_list_children_failure_raises():
+    use_tree({"": [node("P", has_child=True)]})  # P 不在 tree 里 → 列举失败
+    try:
+        sc.bfs_sources("sp", [], "p")
+    except LarkCliError:
+        return "抛 LarkCliError，调用方会中止"
+    raise AssertionError("列举失败竟然没抛异常")
+
+
+@check("起点 get_node 失败 → 抛异常，不当成空知识库")
+def test_root_not_found():
+    use_tree({})
+    try:
+        sc.bfs_sources("sp", ["nope"], "p")
+    except LarkCliError:
+        return "抛 LarkCliError"
+    raise AssertionError("根节点不存在却没抛异常")
+
+
+# ---------------------------------------------------------------------------
+# 4. 多起点
+# ---------------------------------------------------------------------------
+
+@check("多个起点：节点去重、深度正确")
+def test_multi_roots():
+    use_tree({
+        "": [node("A", has_child=True), node("B", has_child=True)],
+        "A": [node("A1", parent="A")],
+        "B": [node("B1", parent="B")],
+    })
+    nodes, listed = sc.bfs_sources("sp", ["A", "B"], "p")
+    tokens = [n["node_token"] for _, n in nodes]
+
+    assert tokens.count("A") == 1 and tokens.count("B") == 1, tokens
+    assert set(tokens) == {"A", "A1", "B", "B1"}, tokens
+    assert listed == {"A", "B"}, listed
+    return f"扫描 {len(tokens)} 个节点，无重复"
+
+
+@check("起点父子里都传：不重复迁，按首次出现计")
+def test_overlapping_roots():
+    use_tree({
+        "": [node("A", has_child=True)],
+        "A": [node("A1", parent="A", has_child=True)],
+        "A1": [node("A2", parent="A1")],
+    })
+    nodes, listed = sc.bfs_sources("sp", ["A", "A1"], "p")
+    tokens = [n["node_token"] for _, n in nodes]
+
+    assert tokens.count("A1") == 1, tokens
+    assert set(tokens) == {"A", "A1", "A2"}, tokens
+    return "重叠起点去重成功"
+
+
+# ---------------------------------------------------------------------------
+# 5. 参数解析
+# ---------------------------------------------------------------------------
+
+@check("--source-roots 支持逗号与 @file，并去重保序")
+def test_resolve_roots():
+    fd, path = tempfile.mkstemp(suffix=".txt")
+    os.close(fd)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# 注释行\nr1\nr2\nr2\n")
+    try:
+        args = type("A", (), {"source_root": "", "source_roots": [f"r3,@{path}"]})()
+        roots = sc.resolve_roots(args)
+        assert roots == ["r3", "r1", "r2"], roots
+        return "顺序保留、重复去掉、注释忽略"
+    finally:
+        os.unlink(path)
+
+
+@check("--source-root 与 --source-roots 互斥由 main 拦截")
+def test_mutual_exclusion():
+    import subprocess
+    py = sys.executable
+    r = subprocess.run(
+        [py, os.path.join(ROOT, "share-copy.py"), "run",
+         "--source-profile", "a", "--target-profile", "b",
+         "--source-space", "s1", "--target-space", "s2",
+         "--source-root", "x", "--source-roots", "y"],
+        capture_output=True, text=True,
+    )
+    assert r.returncode == 2, (r.returncode, r.stdout, r.stderr)
+    assert "不能同时使用" in (r.stdout + r.stderr)
+    return "同时传两个参数直接退出码 2"
+
+
+# ---------------------------------------------------------------------------
+
+def main():
+    ok, fail = 0, 0
+    for name, fn in CHECKS:
+        try:
+            note = fn()
+            ok += 1
+            print(f"  PASS  {name}")
+            if note:
+                print(f"        → {note}")
+        except Exception as e:
+            fail += 1
+            print(f"  FAIL  {name}")
+            print(f"        {type(e).__name__}: {e}")
+    print()
+    print(f"{ok} passed, {fail} failed")
+    return 1 if fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
