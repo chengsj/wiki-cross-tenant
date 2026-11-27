@@ -609,3 +609,92 @@ table.scopes tr.miss td.cap { color: var(--err); }
   .tabs { margin-left: 0; }
   .topbar { padding: 0 14px; gap: 8px; }
 }
+
+/* ============================================================
+   页面 3 · 运行
+   ============================================================ */
+
+.run-panel { padding: 0; overflow: hidden; }
+
+.run-top {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 14px 16px; border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+}
+
+.run-state { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0; flex: 1; }
+.run-title { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+.run-route {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 13px; flex-wrap: wrap;
+}
+.run-route b { font-weight: 600; }
+.run-route .mono { color: var(--muted); font-size: 11.5px; }
+.run-route .arrow { color: var(--muted); }
+
+.run-bar {
+  height: 3px; background: var(--border); overflow: hidden;
+}
+.run-bar > i {
+  display: block; height: 100%; width: 0;
+  background: var(--accent); border-radius: 0 999px 999px 0;
+  transition: width .4s ease;
+}
+/* 还不知道总数时给一条来回跑的条，而不是假装 0% 卡在那里 */
+.run-bar.indet > i {
+  width: 35% !important;
+  animation: run-indet 1.4s ease-in-out infinite;
+}
+@keyframes run-indet {
+  0%   { margin-left: -35%; }
+  100% { margin-left: 100%; }
+}
+
+.run-meta { padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; }
+.run-meta:empty { display: none; }
+
+.run-facts { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-2); }
+.run-facts b { color: var(--text); font-variant-numeric: tabular-nums; }
+.run-facts .bad, .run-facts .bad b { color: var(--err); }
+
+.run-problems {
+  margin: 0; padding-left: 18px;
+  font-size: 12.5px; color: var(--err); display: flex; flex-direction: column; gap: 3px;
+}
+.run-problems.warn { color: var(--warn); }
+
+.run-cmd {
+  font-size: 11.5px; color: var(--muted);
+  overflow-wrap: anywhere; word-break: break-all;
+}
+
+.run-log-tools {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 16px; border-top: 1px solid var(--border);
+  background: var(--panel-2); font-size: 12px;
+}
+.run-log-tools .grow { flex: 1; }
+
+.run-log {
+  height: 46vh; min-height: 220px; overflow-y: auto;
+  padding: 10px 14px;
+  background: var(--panel-2);
+  border-top: 1px solid var(--border);
+  font-family: var(--mono); font-size: 12px; line-height: 1.62;
+}
+
+.run-line { display: flex; gap: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.run-line .ts { color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.run-line .tx { min-width: 0; color: var(--text-2); }
+.run-line.lv-err .tx  { color: var(--err); }
+.run-line.lv-warn .tx { color: var(--warn); }
+.run-line.lv-sys .tx  { color: var(--accent); }
+
+.run-log-empty { color: var(--muted); padding: 6px 0; }
+
+@media (max-width: 820px) {
+  .run-log { height: 40vh; }
+  .run-top { padding: 12px; }
+}

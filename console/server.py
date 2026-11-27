@@ -26,10 +26,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote
 
 try:                                   # 以包方式导入：from console import server
-    from . import accounts, lark, store
+    from . import accounts, lark, runner, store
 except ImportError:                    # console/ 已在 sys.path 上（sync-console.py 的做法）
     import accounts
     import lark
+    import runner
     import store
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -353,6 +354,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._tree_refresh()
             return
 
+        if path == "/api/run" and method in ("GET", "HEAD"):
+            self._run_state(query)
+            return
+        if path == "/api/run/ready" and method in ("GET", "HEAD"):
+            self._run_ready()
+            return
+        if path == "/api/run/start" and method == "POST":
+            self._run_start()
+            return
+        if path == "/api/run/stop" and method == "POST":
+            self._run_stop()
+            return
+
         self._err(404, f"未知接口 {method} {path}")
 
     # ---- 账号：新建 ----
@@ -564,6 +578,69 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         audit(f"POST /api/tree/refresh nodes={len(data.get('nodes') or {})}")
         self._json(200, self._tree_payload(data, {}))
 
+    # ---- 同步执行（页面 3） ----
+
+    @property
+    def _demo(self):
+        return bool(getattr(self.server, "demo", False))
+
+    def _run_state(self, query):
+        since = (query.get("since") or ["0"])[0]
+        try:
+            since_n = max(0, int(since))
+        except ValueError:
+            since_n = 0
+        self._json(200, runner.state(since=since_n, demo=self._demo))
+
+    def _run_ready(self):
+        ready = runner.readiness(demo=self._demo)
+        job = runner.current()
+        running = bool(job and job.alive())
+        problems = list(ready.get("problems") or [])
+        if running:
+            problems.append("已有一次同步在跑")
+        # share-copy.py 只会写 ROOT/state：事实目录另指时，页面显示的账本与真正被写的
+        # 账本不是同一份，跑出来的状态会自相矛盾。这种「看着对、其实错」必须先拦住。
+        default_state = os.path.join(ROOT, "state")
+        if not self._demo and os.path.abspath(store.STATE_DIR) != os.path.abspath(default_state):
+            problems.append(
+                f"当前事实目录是 {store.STATE_DIR}，但 share-copy.py 只会写 {default_state} —— "
+                f"页面看到的状态与运行结果不是同一份账本，先统一目录再用界面跑")
+        # 注意：信封的 ok 表示「这次请求成功」，能不能开跑用 can_run ——
+        # 两者共用 ok 会让前端的统一错误处理把「还不能开始」当成请求失败。
+        self._json(200, {
+            "ok": True,
+            "can_run": bool(ready.get("ok")) and not running,
+            "problems": problems,
+            "warnings": list(ready.get("warnings") or []),
+            "source": ready.get("source"),
+            "target": ready.get("target"),
+            "cmd": ready.get("cmd") or "",
+            "demo": self._demo,
+            "running": running,
+        })
+
+    def _run_start(self):
+        body = self._read_json()
+        audit(f"POST /api/run/start demo={self._demo} keys={_body_keys(body)}")
+        job, err = runner.start(demo=self._demo)
+        if err:
+            self._err(409 if "在跑" in err else 400, err)
+            return
+        snap = job.snapshot()
+        audit(f"run started id={snap['id']} demo={snap['demo']} cmd={snap['cmd'][:300]}")
+        self._json(200, {"ok": True, "job": snap, "lines": [], "next": 0, "first": 0})
+
+    def _run_stop(self):
+        audit("POST /api/run/stop")
+        ok, msg = runner.stop()
+        if not ok:
+            self._err(409, msg)
+            return
+        job = runner.current()
+        self._json(200, {"ok": True, "message": msg,
+                         "job": job.snapshot() if job else None})
+
     # ---- member-id 探测 ----
 
     def _probe_member_id(self):
@@ -704,4 +781,13 @@ def serve(host="127.0.0.1", port=8765, open_browser=True, demo=False):
         print("\n  已停止。")
     finally:
         httpd.server_close()
+        # 同步任务不跟着控制台一起死：中途杀掉脚本会留下未记账的副本。
+        # 只提示，不替用户做决定。
+        job = runner.current()
+        if job and job.alive():
+            print()
+            print("  注意：同步任务仍在后台运行（控制台已退出，脚本不受影响）。")
+            print(f"  实时日志：{job.log_path}")
+            print("  要停它：在任务管理器里结束对应的 python 进程（控制台重启后不再管得住它）。")
+            print(flush=True)
     return httpd

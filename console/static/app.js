@@ -119,9 +119,10 @@
   // ---------- 视图切换 ----------
 
   function switchView(v) {
-    view = v === 'tree' ? 'tree' : 'accounts';
+    view = (v === 'tree' || v === 'run') ? v : 'accounts';
     $('#view-accounts').hidden = view !== 'accounts';
     $('#view-tree').hidden = view !== 'tree';
+    $('#view-run').hidden = view !== 'run';
     $$('#tabs .tab').forEach(function (t) {
       t.classList.toggle('active', t.dataset.view === view);
     });
@@ -129,6 +130,7 @@
     // 顺手同步到地址栏，方便直接分享「打开就是目录页」的链接
     try { history.replaceState(null, '', location.pathname + location.search + '#' + view); } catch (e) {}
     if (view === 'tree') loadTree(true);
+    if (view === 'run') enterRun();
   }
 
   // ---------- 页面 1 渲染 ----------
@@ -659,7 +661,12 @@
       h += '<span class="muted">按每篇约 4 秒估算，约 ' + minutes + ' 分钟</span>';
     }
     h += '<span class="grow"></span>';
-    h += '<button class="btn primary" disabled title="执行能力在 P3 实现，这一页先只做范围与状态">开始同步</button>';
+    if (run.job && run.job.status === 'running') {
+      h += '<button class="btn primary" data-action="switch-view" data-view="run">同步进行中…</button>';
+    } else {
+      h += '<button class="btn primary" data-action="tree-start"'
+         + ' title="按整个知识库执行一次增量同步（勾选集还没接进来）">开始同步</button>';
+    }
     $('#tree-foot').innerHTML = h;
   }
 
@@ -762,6 +769,301 @@
     renderTree();
   }
 
+  // ============================================================
+  // 页面 3 · 运行
+  // ============================================================
+
+  var run = {
+    job: null,          // 服务端当前任务快照（null = 还没跑过）
+    next: 0,            // 已收到的最后一行日志序号，轮询时增量取
+    timer: null,
+    ready: null,        // 前置检查结果
+    readyErr: '',
+    lines: 0,
+    busy: false
+  };
+
+  var RUN_TAG = {
+    running: ['warn', '运行中'],
+    succeeded: ['ok', '已完成'],
+    failed: ['miss', '失败'],
+    stopped: ['dim', '已中止']
+  };
+
+  function runTag(status) {
+    var t = RUN_TAG[status] || ['dim', status || '未知'];
+    return '<span class="tag ' + t[0] + '">' + t[1] + '</span>';
+  }
+
+  function enterRun() {
+    renderRun();
+    if (!run.job || run.job.status !== 'running') loadReady();
+    refreshRun();
+  }
+
+  function loadReady() {
+    return api('/api/run/ready').then(function (r) {
+      run.ready = r;
+      run.readyErr = '';
+      renderRun();
+    }).catch(function (e) {
+      run.ready = null;
+      run.readyErr = e.message;
+      renderRun();
+    });
+  }
+
+  // 全量取一次（进入页面 / 首次探测），之后只按 since 增量取
+  function refreshRun() {
+    return api('/api/run?since=0').then(function (p) {
+      run.job = p.job || null;
+      clearLog(true);
+      if (p.lines && p.lines.length) appendLines(p.lines);
+      run.next = p.next || 0;
+      ensureLogPlaceholder();
+      renderRun();
+      ensureTimer();
+      return p;
+    }).catch(function (e) {
+      toast('读取运行状态失败：' + e.message, 'err');
+    });
+  }
+
+  function pollRun() {
+    api('/api/run?since=' + run.next).then(function (p) {
+      if (p.trimmed) {
+        appendLines([{ n: 0, ts: '', text: '（' + p.trimmed + ' 行较早的日志已滚出内存，完整内容见日志文件）', level: 'sys' }]);
+      }
+      if (p.lines && p.lines.length) appendLines(p.lines);
+      run.next = p.next || run.next;
+      var was = run.job && run.job.status;
+      run.job = p.job || null;
+      if (was === 'running' && run.job && run.job.status !== 'running') onRunFinished();
+      renderRun();
+      ensureTimer();
+    }).catch(function () { /* 服务重启/端口变了：下一次会自己恢复 */ });
+  }
+
+  function ensureTimer() {
+    var need = !!(run.job && run.job.status === 'running');
+    if (need && !run.timer) {
+      run.timer = setInterval(pollRun, 1000);
+    } else if (!need && run.timer) {
+      clearInterval(run.timer);
+      run.timer = null;
+    }
+  }
+
+  function onRunFinished() {
+    var job = run.job;
+    if (job) {
+      toast(job.status === 'succeeded' ? '同步完成' : (job.status === 'stopped' ? '已中止' : '同步失败'),
+            job.status === 'succeeded' ? 'ok' : 'err');
+    }
+    // 账本变了，目录页的状态得跟着重算；用户不在那一页也先标记脏
+    tree.payload = null;
+    if (view === 'tree') loadTree(true);
+    loadReady();
+  }
+
+  function ensureLogPlaceholder() {
+    var el = $('#run-log');
+    if (!el || run.lines) return;
+    el.innerHTML = '<div class="run-log-empty">'
+      + (run.job ? '这次运行还没有输出…' : '还没有运行记录。点右上角「开始同步」。')
+      + '</div>';
+  }
+
+  function clearLog(silent) {
+    var el = $('#run-log');
+    if (!el) return;
+    el.innerHTML = silent ? '' : '<div class="run-log-empty">已清屏（服务端与日志文件不受影响）</div>';
+    run.lines = 0;
+  }
+
+  function appendLines(lines) {
+    var el = $('#run-log');
+    if (!el) return;
+    if (!run.lines) el.innerHTML = '';
+    var h = '';
+    lines.forEach(function (l) {
+      h += '<div class="run-line lv-' + esc(l.level || 'info') + '">'
+         + '<span class="ts">' + esc(l.ts || '') + '</span>'
+         + '<span class="tx">' + esc(l.text || '') + '</span></div>';
+      run.lines += 1;
+    });
+    el.insertAdjacentHTML('beforeend', h);
+
+    // 长跑会把 DOM 撑爆；只留最近 1500 行（完整日志本来就在文件里）
+    while (el.childElementCount > 1500) el.removeChild(el.firstElementChild);
+
+    var follow = $('#run-follow');
+    if (!follow || follow.checked) el.scrollTop = el.scrollHeight;
+    var cnt = $('#run-log-count');
+    if (cnt) cnt.textContent = run.lines + ' 行';
+  }
+
+  function routeHTML(r) {
+    if (!r || !r.source || !r.target) return '';
+    return '<span class="run-route">'
+      + '<b>' + esc(r.source.display_name) + '</b>'
+      + '<span class="mono">' + esc(shortId(r.source.space_id)) + '</span>'
+      + '<span class="arrow">→</span>'
+      + '<b>' + esc(r.target.display_name) + '</b>'
+      + '<span class="mono">' + esc(shortId(r.target.space_id)) + '</span>'
+      + '</span>';
+  }
+
+  function renderRun() {
+    var stateEl = $('#run-state');
+    var actEl = $('#run-actions');
+    var metaEl = $('#run-meta');
+    var barEl = $('#run-bar');
+    if (!stateEl) return;
+
+    var job = run.job;
+    var h = '';
+
+    if (job) {
+      h += runTag(job.status);
+      h += '<span class="run-title">' + esc(job.title || '同步') + '</span>';
+      h += '<span class="muted">耗时 ' + esc(job.elapsed) + '</span>';
+    } else {
+      var r = run.ready;
+      if (run.readyErr) {
+        h += '<span class="tag miss">检查失败</span><span class="muted">' + esc(run.readyErr) + '</span>';
+      } else if (!r) {
+        h += '<span class="spinner"></span><span class="muted">检查前置条件…</span>';
+      } else {
+        h += r.can_run ? '<span class="tag ok">可以开始</span>' : '<span class="tag miss">还不能开始</span>';
+        h += routeHTML(r);
+      }
+    }
+    stateEl.innerHTML = h;
+
+    // ---- 按钮 ----
+    var a = '';
+    if (!job) {
+      var can = !!(run.ready && run.ready.can_run);
+      a += '<button class="btn primary" data-action="run-ask"' + (can ? '' : ' disabled')
+         + ' title="' + (can ? '按整个知识库执行一次增量同步' : '先解决左边的阻断项') + '">开始同步</button>';
+      a += '<button class="btn ghost" data-action="run-ready">重新检查</button>';
+    } else if (job.status === 'running') {
+      a += '<button class="btn danger" data-action="run-ask-stop">中止</button>';
+    } else {
+      a += '<button class="btn primary" data-action="run-ask">再跑一次</button>';
+      a += '<button class="btn ghost" data-action="run-ready">重新检查</button>';
+    }
+    actEl.innerHTML = a;
+
+    // ---- 进度条 ----
+    var pr = (job && job.progress) || {};
+    if (job && job.status === 'running') {
+      barEl.hidden = false;
+      var pct = pr.total ? Math.min(100, Math.round(pr.done * 100 / pr.total)) : 0;
+      barEl.firstElementChild.style.width = pct + '%';
+      barEl.classList.toggle('indet', !pr.total);
+    } else {
+      barEl.hidden = true;
+    }
+
+    // ---- 说明区 ----
+    var m = '';
+    if (job) {
+      var c = job.counts || {};
+      m += '<div class="run-facts">';
+      m += '<span>进度 <b>' + (pr.done || 0) + '</b>' + (pr.total ? ' / ' + pr.total : '') + '</span>';
+      m += '<span>复制成功 <b>' + (c.ok || 0) + '</b></span>';
+      if (c.changed) m += '<span>更新 <b>' + c.changed + '</b></span>';
+      if (c.deleted) m += '<span>回收 <b>' + c.deleted + '</b></span>';
+      if (c.failed) m += '<span class="bad">失败 <b>' + c.failed + '</b></span>';
+      if (job.exit_code !== null && job.exit_code !== undefined && job.status !== 'running') {
+        m += '<span>退出码 <b>' + job.exit_code + '</b></span>';
+      }
+      m += '</div>';
+      if (job.error) m += '<p class="hint err">' + esc(job.error) + '</p>';
+      m += '<p class="hint mono run-cmd" title="可复制到终端复现">' + esc(job.cmd) + '</p>';
+      if (job.log_path) {
+        m += '<p class="hint">日志文件 <span class="mono">' + esc(job.log_path) + '</span></p>';
+      }
+    } else if (run.ready) {
+      var r2 = run.ready;
+      if (r2.problems && r2.problems.length) {
+        m += '<ul class="run-problems">';
+        r2.problems.forEach(function (p) { m += '<li>' + esc(p) + '</li>'; });
+        m += '</ul>';
+      }
+      if (r2.warnings && r2.warnings.length) {
+        m += '<ul class="run-problems warn">';
+        r2.warnings.forEach(function (p) { m += '<li>' + esc(p) + '</li>'; });
+        m += '</ul>';
+      }
+      if (r2.cmd) m += '<p class="hint mono run-cmd" title="可复制到终端复现">' + esc(r2.cmd) + '</p>';
+      m += '<p class="hint">本次按<strong>整个知识库</strong>同步（勾选集还没接进来）；'
+         + '与命令行执行 <code>share-copy.py run</code> 完全等价。</p>';
+    }
+    metaEl.innerHTML = m;
+  }
+
+  function askStart() {
+    var r = run.ready;
+    if (!r || !r.can_run) { toast('前置条件未满足，先看阻断项', 'err'); return; }
+    var body = '<p>这次会把源知识库的<strong>全部节点</strong>增量同步到目标端（勾选集还没接进来）。</p>'
+      + '<dl class="kv">'
+      + '<dt>源</dt><dd>' + esc(r.source.display_name) + ' · <span class="mono">' + esc(r.source.space_id) + '</span></dd>'
+      + '<dt>目标</dt><dd>' + esc(r.target.display_name) + ' · <span class="mono">' + esc(r.target.space_id) + '</span></dd>'
+      + '</dl>'
+      + '<p class="hint">会向目标知识库写入文档，并临时改动源文档的协作者与外部分享设置（脚本会自己恢复）。</p>'
+      + '<p class="hint mono run-cmd">' + esc(r.cmd) + '</p>';
+    openModal('开始同步？', body,
+      '<button class="btn ghost" data-action="close-modal">取消</button>'
+      + '<button class="btn primary" data-action="run-start">确认开始</button>');
+  }
+
+  function doStart() {
+    closeModal();
+    if (run.busy) return;
+    run.busy = true;
+    renderRun();
+    api('/api/run/start', { method: 'POST', body: {} }).then(function (p) {
+      closeLogAndReset(p);
+      toast('已开始同步', 'ok');
+    }).catch(function (e) {
+      toast('无法开始：' + e.message, 'err');
+      loadReady();
+    }).then(function () {
+      run.busy = false;
+      renderRun();
+    });
+  }
+
+  function closeLogAndReset(p) {
+    run.job = p.job || null;
+    run.next = 0;
+    clearLog(true);
+    if (p.lines && p.lines.length) appendLines(p.lines);
+    ensureLogPlaceholder();
+    renderRun();
+    ensureTimer();
+  }
+
+  function askStop() {
+    var body = '<p>中止后：已完成复制并记账的节点会保留，下次运行自动续跑。</p>'
+      + '<p class="hint">正在复制的那一篇可能在目标端留下<strong>未记账的副本</strong>，'
+      + '下次运行会再复制一份。建议等当前这篇过去再停。</p>';
+    openModal('中止这次同步？', body,
+      '<button class="btn ghost" data-action="close-modal">继续跑</button>'
+      + '<button class="btn danger" data-action="run-stop">中止</button>');
+  }
+
+  function doStop() {
+    closeModal();
+    api('/api/run/stop', { method: 'POST' }).then(function (r) {
+      toast(r.message, 'ok');
+      return refreshRun();
+    }).catch(function (e) { toast('中止失败：' + e.message, 'err'); });
+  }
+
   // ---------- 事件 ----------
 
   function patchField(profile, field, value) {
@@ -853,6 +1155,20 @@
     if (action === 'tree-expand') { expandAll(false); return; }
     if (action === 'tree-collapse') { expandAll(true); return; }
 
+    // ---- 运行页 ----
+    if (action === 'tree-start') {
+      // 从目录页点开始：先确保有前置检查结果，再弹确认
+      var go = (run.ready && run.ready.can_run) ? Promise.resolve() : loadReady();
+      go.then(askStart);
+      return;
+    }
+    if (action === 'run-ask') { askStart(); return; }
+    if (action === 'run-start') { doStart(); return; }
+    if (action === 'run-ask-stop') { askStop(); return; }
+    if (action === 'run-stop') { doStop(); return; }
+    if (action === 'run-ready') { busy(btn, true); loadReady().then(function () { busy(btn, false); }); return; }
+    if (action === 'run-clear') { clearLog(false); return; }
+
     if (action === 'tree-demo-hint') {
       var box = $('#tree-demo-hint');
       if (box) box.hidden = !box.hidden;
@@ -900,16 +1216,18 @@
 
   // 恢复上次所在的页面；没有账号时直接进目录页（新用户更想看「有哪些文档」）
   var saved = (location.hash || '').replace('#', '');
-  if (saved !== 'tree' && saved !== 'accounts') {
+  if (saved !== 'tree' && saved !== 'accounts' && saved !== 'run') {
     saved = '';
     try { saved = sessionStorage.getItem('wiki-console-view') || ''; } catch (e) {}
   }
 
   load().then(function (st) {
-    var initial = saved === 'tree' || saved === 'accounts'
+    var initial = (saved === 'tree' || saved === 'accounts' || saved === 'run')
       ? saved
       : ((st.accounts || []).length ? 'accounts' : 'tree');
     switchView(initial);
+    // 目录页的按钮要知道「后台是不是已经有任务在跑」；服务刚起时这一下很便宜
+    if (initial !== 'run') refreshRun();
   }).catch(function () {
     switchView('accounts');
   });

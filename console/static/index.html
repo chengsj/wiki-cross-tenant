@@ -17,6 +17,7 @@
   <nav class="tabs" id="tabs">
     <button class="tab" data-action="switch-view" data-view="accounts">账号</button>
     <button class="tab" data-action="switch-view" data-view="tree">目录</button>
+    <button class="tab" data-action="switch-view" data-view="run">运行</button>
   </nav>
   <div class="env" id="env"></div>
 </header>
@@ -173,11 +174,49 @@
         </div>
 
         <p class="muted tree-legend">
-          状态口径：已同步 = 目标端与源端编辑时间一致；源端有更新 = 迁过但源端又改过；
-          未同步 = 还没迁；失败 = 上次运行没成功。<strong>执行能力在 P3</strong>，
-          这一页目前只负责看清范围与状态。
+          状态口径：已同步 = 目标端与编辑时间一致；源端有更新 = 迁过但源端又改过；
+          未同步 = 还没迁；失败 = 上次运行没成功。
+          点「开始同步」跳到「运行」页，按<strong>整个知识库</strong>执行一次增量同步。
         </p>
       </div>
+    </section>
+
+    <!-- ================= 页面 3 · 运行 ================= -->
+    <section id="view-run" hidden>
+
+      <section class="section-head">
+        <h2>同步执行</h2>
+        <p class="muted">
+          执行的是 <code>share-copy.py run</code>，与命令行完全同一条路径：
+          BFS 源端 → 给目标账号加协作者 → 服务端复制 → 移除协作者。
+          日志同时落盘到 <code>console/logs/runs/</code>，页面关了也能查。
+        </p>
+      </section>
+
+      <section class="panel run-panel">
+        <div class="run-top">
+          <div class="run-state" id="run-state"></div>
+          <div class="run-actions" id="run-actions"></div>
+        </div>
+        <div class="run-bar" id="run-bar" hidden><i></i></div>
+        <div class="run-meta" id="run-meta"></div>
+
+        <div class="run-log-tools">
+          <label class="switch">
+            <input type="checkbox" id="run-follow" checked>
+            <span>跟随最新</span>
+          </label>
+          <span class="grow"></span>
+          <span class="muted" id="run-log-count"></span>
+          <button class="btn sm ghost" data-action="run-clear">清屏（只清显示）</button>
+        </div>
+        <div class="run-log" id="run-log"><div class="run-log-empty">还没有运行记录。点右上角「开始同步」。</div></div>
+      </section>
+
+      <p class="muted tree-legend">
+        <strong>中止是「断开」不是「回滚」</strong>：已复制完成的节点都已记账，下次运行会续跑；
+        但正在复制的那一篇可能在目标端留下未记账的副本。要停就在节点之间停，别在长文档上停。
+      </p>
     </section>
 
     <footer class="foot">

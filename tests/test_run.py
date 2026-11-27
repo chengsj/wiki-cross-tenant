@@ -1,0 +1,565 @@
+"""页面 3（同步执行）回归测试。
+
+不依赖 pytest，直接跑：
+    python tests/test_run.py
+
+重点固定四类容易回归的行为：
+
+  1. **参数口径**：`run` 的 argv 只能来自账号配置，不许掺进勾选集参数
+     （这一版刻意没接 `--source-roots`，接的时候必须是有意识的选择，不能悄悄混进来）
+  2. **单飞**：同一时刻只允许一个任务，第二次启动必须是 409 而不是排队
+  3. **进程边界**：输出逐行回传、退出码→状态、日志双写（内存 + 文件 + 摘要）
+  4. **演示模式不碰真实世界**：不拉起子进程、不要求账号、不写目标端
+"""
+import http.client as httpclient
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "console"))
+
+import accounts     # noqa: E402
+import runner       # noqa: E402
+import server       # noqa: E402
+import store        # noqa: E402
+
+CHECKS = []
+_TMP = tempfile.mkdtemp(prefix="run-test-")
+
+
+def check(name):
+    def deco(fn):
+        CHECKS.append((name, fn))
+        return fn
+    return deco
+
+
+# ---------------------------------------------------------------------------
+# 隔离
+# ---------------------------------------------------------------------------
+
+def setup_isolation():
+    d = os.path.join(_TMP, "console")
+    os.makedirs(d, exist_ok=True)
+    accounts.CONSOLE_DIR = d
+    accounts.ACC_PATH = os.path.join(d, "accounts.json")
+    runner.RUN_DIR = os.path.join(d, "runs")
+    os.makedirs(runner.RUN_DIR, exist_ok=True)
+    server.LOG_DIR = os.path.join(d, "logs")
+    runner._CURRENT = None
+
+
+def reset():
+    if os.path.exists(accounts.ACC_PATH):
+        os.unlink(accounts.ACC_PATH)
+    runner._CURRENT = None
+
+
+def save_accounts(*items):
+    accounts.save({"accounts": list(items)})
+
+
+def acc(profile, role, space, member=""):
+    return {"profile": profile, "display_name": profile.upper(), "role": role,
+            "space_id": space, "domain": "x.feishu.cn", "target_member_id": member}
+
+
+def fake_login(mapping):
+    """替换 profile list，模拟「这些 profile 的 token 有效」。"""
+    def _list(timeout=25):
+        return [{"name": k, "appId": k, "tokenStatus": v} for k, v in mapping.items()], ""
+    return _list
+
+
+class patch:
+    """临时替换属性，退出时还原。"""
+
+    def __init__(self, obj, name, value):
+        self.obj, self.name, self.value = obj, name, value
+        self.old = getattr(obj, name)
+
+    def __enter__(self):
+        setattr(self.obj, self.name, self.value)
+        return self
+
+    def __exit__(self, *a):
+        setattr(self.obj, self.name, self.old)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 1. 前置检查
+# ---------------------------------------------------------------------------
+
+@check("没有账号：拦下来，并说清缺什么")
+def test_ready_no_accounts():
+    reset()
+    r = runner.readiness()
+    assert not r["ok"]
+    assert any("账号" in p for p in r["problems"]), r["problems"]
+    assert r["source"] is None and r["target"] is None
+    return r["problems"][0]
+
+
+@check("两端齐备 + 已登录：可以开始，命令行只含账号参数")
+def test_ready_ok():
+    reset()
+    save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1", "ou_x"))
+    with patch(runner.lark, "profile_list", fake_login({"src": "valid", "tgt": "valid"})):
+        r = runner.readiness()
+    assert r["ok"], r["problems"]
+    assert r["source"]["space_id"] == "S1" and r["target"]["space_id"] == "T1"
+    cmd = r["cmd"]
+    assert "--source-space S1" in cmd and "--target-space T1" in cmd, cmd
+    assert "--target-member-id ou_x" in cmd, cmd
+    return cmd
+
+
+@check("两个源端账号：明确报「恰好 1 个」，不猜哪个对")
+def test_ready_two_sources():
+    reset()
+    save_accounts(acc("s1", "source", "S1"), acc("s2", "source", "S2"),
+                  acc("t", "target", "T1"))
+    with patch(runner.lark, "profile_list", fake_login({"s1": "valid", "s2": "valid", "t": "valid"})):
+        r = runner.readiness()
+    assert not r["ok"]
+    assert any("恰好 1 个" in p and "源租户" in p for p in r["problems"]), r["problems"]
+    return "；".join(r["problems"])
+
+
+@check("源与目标是同一个 profile：拒绝（会复制进自己）")
+def test_ready_same_profile():
+    reset()
+    save_accounts(acc("same", "source", "S1"), acc("same", "target", "T1"))
+    with patch(runner.lark, "profile_list", fake_login({"same": "valid"})):
+        r = runner.readiness()
+    assert not r["ok"]
+    assert any("同一个 profile" in p for p in r["problems"]), r["problems"]
+    return r["problems"][0]
+
+
+@check("没填 Space / 没登录：分别给出可执行的提示")
+def test_ready_missing_space_and_login():
+    reset()
+    save_accounts(acc("src", "source", ""), acc("tgt", "target", "T1"))
+    with patch(runner.lark, "profile_list", fake_login({"src": "expired", "tgt": "valid"})):
+        r = runner.readiness()
+    assert not r["ok"]
+    joined = " ".join(r["problems"])
+    assert "Space ID" in joined, joined
+    assert "未登录" in joined and "expired" in joined, joined
+    return joined
+
+
+@check("没填 target_member_id：只警告不拦（脚本自己会 WARN 继续跑）")
+def test_ready_member_warn():
+    reset()
+    save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1"))
+    with patch(runner.lark, "profile_list", fake_login({"src": "valid", "tgt": "valid"})):
+        r = runner.readiness()
+    assert r["ok"], r["problems"]
+    assert any("target_member_id" in w for w in r["warnings"]), r["warnings"]
+    return r["warnings"][0][:40]
+
+
+@check("演示模式：没账号也能开始，且标明用的是构造账号")
+def test_ready_demo_no_accounts():
+    reset()
+    r = runner.readiness(demo=True)
+    assert r["ok"], r["problems"]
+    assert r["source"]["synthetic"] and r["target"]["synthetic"]
+    assert "演示" in r["cmd"], r["cmd"]
+    return r["cmd"]
+
+
+# ---------------------------------------------------------------------------
+# 2. 参数口径
+# ---------------------------------------------------------------------------
+
+@check("★ argv 不含任何勾选集参数（这一版刻意没接）")
+def test_argv_has_no_selection_flags():
+    reset()
+    save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1", "ou_x"))
+    with patch(runner.lark, "profile_list", fake_login({"src": "valid", "tgt": "valid"})):
+        r = runner.readiness()
+    argv = runner.build_argv(r)
+    joined = " ".join(argv)
+    for flag in ("--source-root", "--source-roots", "--ancestors", "--use-cached-tree"):
+        assert flag not in argv, f"argv 里混进了 {flag}：{joined}"
+    assert argv[1] == runner.SCRIPT, argv
+    assert argv.count("run") == 1, argv
+    assert argv[argv.index("--source-space") + 1] == "S1"
+    return "argv 只有账号与 space 参数，整库同步"
+
+
+# ---------------------------------------------------------------------------
+# 3. 日志解析与任务对象
+# ---------------------------------------------------------------------------
+
+@check("进度与计数从日志行里解析（格式变了最多让进度停住，不影响运行）")
+def test_job_parse():
+    job = runner.Job([], title="t")
+    job.emit("=== 增量模式 ===")
+    job.emit("[3/12] depth=1 docx: 供应商清单")
+    assert job.progress == {"done": 3, "total": 12}, job.progress
+    job.emit("  COPY FAIL: 99991679")
+    assert job._lines[-1]["level"] == "err", job._lines[-1]
+    job.emit("WARN: target_member_id 未设置")
+    assert job._lines[-1]["level"] == "warn"
+    job.emit("[4/12] depth=1 docx: 选品规范")
+    assert job.progress == {"done": 4, "total": 12}
+    job.emit("done. copied=4 resumed_skip=2 failures=1")
+    assert job.counts["ok"] == 4 and job.counts["skipped"] == 2 and job.counts["failed"] == 1
+    return "进度 4/12，计数 4/2/1"
+
+
+@check("增量摘要行覆盖计数口径")
+def test_job_parse_incremental():
+    job = runner.Job([], title="t")
+    job.emit("增量完成. new_copied=7 deleted=2 out_of_scope=5 changed=3 moved=1 skipped=4")
+    c = job.counts
+    assert (c["ok"], c["deleted"], c["changed"], c["skipped"]) == (7, 2, 3, 4), c
+    return str(c)
+
+
+@check("lines_since 增量返回，且老行被裁掉时能报告缺口")
+def test_lines_since_and_trim():
+    job = runner.Job([], title="t")
+    for i in range(5):
+        job.emit(f"line {i}")
+    lines, first, last = job.lines_since(2)
+    assert [x["n"] for x in lines] == [3, 4, 5], lines
+    assert first == 1 and last == 5
+
+    old = runner.MAX_LINES
+    runner.MAX_LINES = 3
+    try:
+        job2 = runner.Job([], title="t")
+        for i in range(6):
+            job2.emit(f"l{i}")
+        lines2, first2, last2 = job2.lines_since(0)
+        assert len(lines2) == 3 and first2 == 4 and last2 == 6, (len(lines2), first2, last2)
+    finally:
+        runner.MAX_LINES = old
+    return "增量正确；超出上限只留最新 3 行"
+
+
+@check("空闲时 state() 是空壳，不会 500")
+def test_state_idle():
+    reset()
+    s = runner.state(since=0, demo=True)
+    assert s["ok"] and s["job"] is None and s["lines"] == [] and s["next"] == 0
+    return "job=None"
+
+
+# ---------------------------------------------------------------------------
+# 4. 真子进程（用一个假脚本冒充 share-copy.py）
+# ---------------------------------------------------------------------------
+
+def stub(name, body):
+    p = os.path.join(_TMP, name)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(body)
+    return p
+
+
+STUB_OK = """import sys, time
+for i in range(1, 4):
+    print("[%d/3] depth=0 docx: 文档%d" % (i, i), flush=True)
+    time.sleep(0.05)
+    print("  → node=wikcn%d" % i, flush=True)
+print("done. copied=3 resumed_skip=0 failures=0", flush=True)
+"""
+
+STUB_FAIL = """import sys
+print("ERROR: 扫描源知识库失败，已中止", flush=True)
+sys.exit(3)
+"""
+
+STUB_LONG = """import sys, time
+i = 0
+while True:
+    i += 1
+    print("[%d/999] depth=0 docx: 长任务" % i, flush=True)
+    time.sleep(0.1)
+"""
+
+
+def wait_done(timeout=15):
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        job = runner.current()
+        if job and job.status != "running":
+            return job
+        time.sleep(0.05)
+    raise AssertionError("任务没有在 %.1fs 内结束：%s" % (
+        timeout, runner.current().snapshot() if runner.current() else None))
+
+
+@check("跑完退出 0：状态 succeeded，日志进内存 + 落盘 + 写摘要")
+def test_real_run_ok():
+    reset()
+    job, err = runner.start(_argv=[sys.executable, stub("ok.py", STUB_OK)])
+    assert job and not err, err
+    done = wait_done()
+    assert done.status == "succeeded", done.snapshot()
+    assert done.counts["ok"] == 3, done.counts
+    assert done.progress == {"done": 3, "total": 3}, done.progress
+
+    lines, _first, last = done.lines_since(0)
+    assert last == len(lines), (last, len(lines))
+    assert any("done. copied=3" in x["text"] for x in lines)
+
+    assert os.path.exists(done.log_path), "日志没有落盘"
+    with open(done.log_path, "r", encoding="utf-8") as f:
+        body = f.read()
+    assert "done. copied=3" in body, body[-200:]
+
+    snap_json = done.log_path[:-4] + ".json"
+    assert os.path.exists(snap_json), "摘要 json 没有写"
+    with open(snap_json, "r", encoding="utf-8") as f:
+        meta = json.load(f)
+    assert meta["status"] == "succeeded" and meta["counts"]["ok"] == 3, meta
+    return "3 条成功；日志与摘要都在 %s" % os.path.basename(done.log_path)
+
+
+@check("非 0 退出码：状态 failed，错误写进快照")
+def test_real_run_fail():
+    reset()
+    job, err = runner.start(_argv=[sys.executable, stub("fail.py", STUB_FAIL)])
+    assert job and not err, err
+    done = wait_done()
+    assert done.status == "failed", done.snapshot()
+    assert done.exit_code == 3, done.exit_code
+    assert "退出码 3" in (done.error or ""), done.error
+    return done.error
+
+
+@check("同一时刻只能跑一个：第二次启动直接拒绝")
+def test_single_flight():
+    reset()
+    job, err = runner.start(_argv=[sys.executable, stub("long1.py", STUB_LONG)])
+    assert job and not err, err
+    time.sleep(0.2)
+    job2, err2 = runner.start(_argv=[sys.executable, stub("long2.py", STUB_LONG)])
+    assert job2 is None and "在跑" in err2, err2
+
+    ok, msg = runner.stop()
+    assert ok, msg
+    done = wait_done(timeout=20)
+    assert done.status == "stopped", done.snapshot()
+    return "第二次被拒；中止后状态 stopped"
+
+
+@check("中止：先 terminate，进程真的退了，状态 stopped 而不是 failed")
+def test_stop_marks_stopped():
+    reset()
+    job, err = runner.start(_argv=[sys.executable, stub("long3.py", STUB_LONG)])
+    assert job and not err, err
+    time.sleep(0.5)
+    assert job.status == "running"
+    ok, msg = runner.stop()
+    assert ok, msg
+    done = wait_done(timeout=20)
+    assert done.status == "stopped", done.snapshot()
+    lines, _f, _l = done.lines_since(0)
+    assert any("中止" in x["text"] for x in lines), [x["text"] for x in lines[-3:]]
+    return "状态 stopped，日志留了中止说明"
+
+
+@check("没在跑时点中止：给 409 口径的提示，不报「成功」")
+def test_stop_when_idle():
+    reset()
+    ok, msg = runner.stop()
+    assert not ok and "没有" in msg, msg
+    return msg
+
+
+@check("演示模式绝不拉起子进程")
+def test_demo_never_spawns():
+    reset()
+    real = runner.subprocess.Popen
+
+    def boom(*a, **kw):
+        raise AssertionError("演示模式不该启动真实进程")
+
+    # 先掐掉 lark-cli 那次真实调用（它自己会 spawn），再看演示路径有没有 spawn
+    runner.subprocess.Popen = boom
+    try:
+        with patch(runner.lark, "profile_list", fake_login({})):
+            job, err = runner.start(demo=True)
+            assert job and not err, err
+            assert job.demo and job.command_line().startswith("（演示）"), job.command_line()
+            assert job.proc is None, "演示任务竟然有子进程句柄"
+            done = wait_done(timeout=30)
+        assert done.status == "succeeded", done.snapshot()
+        assert done.counts["ok"] > 0, done.counts
+    finally:
+        runner.subprocess.Popen = real
+    return "模拟跑完 %d 篇，未启动任何进程" % done.counts["ok"]
+
+
+# ---------------------------------------------------------------------------
+# 5. HTTP 接口
+# ---------------------------------------------------------------------------
+
+_SRV = {}
+
+
+def http(method, path, token=None, body=None):
+    if not _SRV.get("httpd"):
+        httpd = server.make_server("127.0.0.1", 0, demo=True)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        _SRV["httpd"] = httpd
+        _SRV["port"] = httpd.server_address[1]
+        _SRV["token"] = httpd.token
+    conn = httpclient.HTTPConnection("127.0.0.1", _SRV["port"], timeout=10)
+    headers = {}
+    if token is not None:
+        headers["X-Console-Token"] = token
+    payload = None
+    if body is not None:
+        payload = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    conn.request(method, path, body=payload, headers=headers)
+    resp = conn.getresponse()
+    raw = resp.read()
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:                              # noqa: BLE001
+        data = raw.decode("utf-8", "replace")
+    conn.close()
+    return resp.status, data
+
+
+@check("接口层：运行相关接口都要令牌")
+def test_http_token_required():
+    for path, method in (("/api/run", "GET"), ("/api/run/ready", "GET"),
+                         ("/api/run/start", "POST"), ("/api/run/stop", "POST")):
+        code, data = http(method, path)
+        assert code == 401, (path, code, data)
+    return "4 个接口无令牌一律 401"
+
+
+@check("接口层：开始 → 轮询 → 重复启动 409 → 中止")
+def test_http_run_flow():
+    reset()
+    tok = _SRV.get("token")
+    if tok is None:
+        http("GET", "/api/run")
+        tok = _SRV["token"]
+
+    code, r = http("GET", "/api/run/ready", token=tok)
+    # 信封 ok 恒为 True；能不能开跑看 can_run（两者共用 ok 会让「还不能开始」被当成请求失败）
+    assert code == 200 and r["ok"] and r["can_run"], r
+
+    code, r = http("POST", "/api/run/start", token=tok, body={})
+    assert code == 200 and r["job"]["status"] == "running", r
+
+    code, r2 = http("POST", "/api/run/start", token=tok, body={})
+    assert code == 409, (code, r2)
+
+    time.sleep(2.0)                 # 演示脚本前 5 行是准备阶段，约 0.9s 后才出进度
+    code, s = http("GET", "/api/run?since=0", token=tok)
+    assert code == 200 and s["lines"], s
+    assert any("BFS" in x["text"] for x in s["lines"]), [x["text"] for x in s["lines"][:5]]
+
+    code, r3 = http("POST", "/api/run/stop", token=tok, body={})
+    assert code == 200, r3
+
+    for _ in range(60):
+        time.sleep(0.2)
+        code, s = http("GET", "/api/run?since=%d" % s["next"], token=tok)
+        if s["job"] and s["job"]["status"] != "running":
+            break
+    assert s["job"]["status"] in ("stopped", "succeeded"), s["job"]
+    return "start/409/stop 全通，最终 %s" % s["job"]["status"]
+
+
+@check("接口层：事实目录不是 state/ 时禁止开跑（否则账本与页面不一致）")
+def test_http_state_dir_guard():
+    reset()
+    # 必须是非演示服务：演示模式本来就不写任何账本，这条守卫对它不适用
+    httpd = server.make_server("127.0.0.1", 0, demo=False)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port, tok = httpd.server_address[1], httpd.token
+    old = store.STATE_DIR
+    store.set_state_dir(os.path.join(_TMP, "elsewhere"))
+    try:
+        conn = httpclient.HTTPConnection("127.0.0.1", port, timeout=15)
+        conn.request("GET", "/api/run/ready", headers={"X-Console-Token": tok})
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        code = resp.status
+        conn.close()
+    finally:
+        store.set_state_dir(old)
+        httpd.shutdown()
+        httpd.server_close()
+    assert code == 200 and data["ok"], data
+    assert data["can_run"] is False, data
+    assert any("state" in p for p in data["problems"]), data["problems"]
+    return data["problems"][-1][:70]
+
+
+@check("接口层：跑不了时信封 ok 仍为 True，阻断项放在 can_run/problems")
+def test_http_ready_blocked():
+    reset()
+    tok = _SRV.get("token") or (http("GET", "/api/run") or [None, {}])[1].get("token")
+    # 演示模式下永远能跑，所以这里直接调 runner 覆盖掉账号来源，验证信封口径
+    with patch(runner, "readiness",
+               lambda demo=False: {"ok": False, "problems": ["缺少目标端账号"],
+                                   "warnings": [], "source": None, "target": None,
+                                   "cmd": "", "demo": demo}):
+        code, r = http("GET", "/api/run/ready", token=tok)
+    assert code == 200, (code, r)
+    assert r["ok"] is True, "信封 ok 表示请求成功，不该被业务状态带成 False"
+    assert r["can_run"] is False and r["problems"] == ["缺少目标端账号"], r
+    return "ok=True / can_run=False / problems 原样回传"
+
+
+@check("接口层：/api/tree 与 /api/run 互不影响（同一份令牌）")
+def test_http_tree_untouched():
+    tok = _SRV.get("token")
+    code, t = http("GET", "/api/tree", token=tok)
+    assert code == 200 and t["ok"], t
+    code, r = http("GET", "/api/run", token=tok)
+    assert code == 200 and r["ok"], r
+    return "tree 与 run 各自正常"
+
+
+# ---------------------------------------------------------------------------
+
+def main():
+    setup_isolation()
+    print(f"  临时目录: {_TMP}")
+    print()
+    ok, fail = 0, 0
+    for name, fn in CHECKS:
+        try:
+            note = fn()
+            ok += 1
+            print(f"  PASS  {name}")
+            if note:
+                print(f"        → {note}")
+        except Exception as e:                     # noqa: BLE001
+            fail += 1
+            print(f"  FAIL  {name}")
+            print(f"        {type(e).__name__}: {e}")
+    runner._CURRENT = None
+    if _SRV.get("httpd"):
+        _SRV["httpd"].shutdown()
+        _SRV["httpd"].server_close()
+    print()
+    print(f"{ok} passed, {fail} failed")
+    return 1 if fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
