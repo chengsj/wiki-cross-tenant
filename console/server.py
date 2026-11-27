@@ -26,10 +26,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, unquote
 
 try:                                   # 以包方式导入：from console import server
-    from . import accounts, lark
+    from . import accounts, lark, store
 except ImportError:                    # console/ 已在 sys.path 上（sync-console.py 的做法）
     import accounts
     import lark
+    import store
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(ROOT, "console", "static")
@@ -72,9 +73,10 @@ class ConsoleServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, token):
+    def __init__(self, addr, token, demo=False):
         super().__init__(addr, ConsoleHandler)
         self.token = token
+        self.demo = demo
         self.port = self.server_address[1]
         self.started_at = time.time()
 
@@ -299,6 +301,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             data = accounts.build_state()
             data["ok"] = True
             data["port"] = self.server.port
+            data["demo"] = bool(getattr(self.server, "demo", False))
             self._json(200, data)
             return
 
@@ -335,6 +338,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         if path == "/api/probe-member-id" and method == "POST":
             self._probe_member_id()
+            return
+
+        if path == "/api/tree" and method in ("GET", "HEAD"):
+            self._tree(query)
+            return
+        if path == "/api/tree/select" and method == "POST":
+            self._tree_select()
+            return
+        if path == "/api/tree/skip" and method == "POST":
+            self._tree_skip()
+            return
+        if path == "/api/tree/refresh" and method == "POST":
+            self._tree_refresh()
             return
 
         self._err(404, f"未知接口 {method} {path}")
@@ -466,6 +482,88 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         rep = accounts.scope_report(profile, acc.get("role") or "source")
         self._json(200, {"ok": True, "scope_report": rep})
 
+    # ---- 目录树（页面 2） ----
+
+    @staticmethod
+    def _tree_params(query):
+        def one(name):
+            return (query.get(name) or [""])[0]
+        return {
+            "status": one("status"),
+            "q": one("q"),
+            "obj_type": one("type"),
+            "trashed": one("trashed") in ("1", "true", "yes"),
+        }
+
+    def _tree_payload(self, data, params):
+        tree, matched = store.build_view(data, **params)
+        return {
+            "ok": True,
+            "tree": tree,
+            "matched": matched,
+            "summary": store.summary(data),
+            "types": store.obj_types(data),
+            "meta": store.space_meta(data),
+            "has_facts": store.has_facts(),
+            "demo": bool(getattr(self.server, "demo", False)),
+        }
+
+    def _tree(self, query):
+        params = self._tree_params(query)
+        data = store.ready()
+        audit(f"GET /api/tree status={params['status'] or '-'} type={params['obj_type'] or '-'}")
+        self._json(200, self._tree_payload(data, params))
+
+    def _tree_select(self):
+        body = self._read_json()
+        raw = body.get("tokens")
+        if not isinstance(raw, list) or not raw:
+            self._err(400, "tokens 必须是非空数组")
+            return
+        tokens = [str(t) for t in raw][:20000]
+        selected = bool(body.get("selected", True))
+        subtree = bool(body.get("subtree", False))
+        res = store.set_selected(tokens, selected=selected, subtree=subtree)
+        data = store.load_nodes()
+        audit(f"POST /api/tree/select n={len(tokens)} selected={selected} "
+              f"subtree={subtree} changed={res['changed']}")
+        self._json(200, {
+            "ok": True,
+            "changed": res["changed"],
+            "touched": res["touched"],
+            "summary": store.summary(data),
+            "states": store.snapshot(data, res["tokens"]),
+        })
+
+    def _tree_skip(self):
+        body = self._read_json()
+        token = str(body.get("token") or "").strip()
+        if not token:
+            self._err(400, "token 不能为空")
+            return
+        skipped = bool(body.get("skipped", True))
+        if not store.set_skipped(token, skipped):
+            self._err(404, "树里没有这个节点，请先刷新目录")
+            return
+        data = store.load_nodes()
+        audit(f"POST /api/tree/skip token={token} skipped={skipped}")
+        self._json(200, {
+            "ok": True,
+            "skipped": skipped,
+            "summary": store.summary(data),
+            "states": store.snapshot(data, [token]),
+        })
+
+    def _tree_refresh(self):
+        if not store.has_facts():
+            self._err(400,
+                      "还没有源端目录快照（source-tree.json 为空）。"
+                      "请先跑一次 share-copy.py，或用 python sync-console.py --demo 看演示。")
+            return
+        data = store.refresh()
+        audit(f"POST /api/tree/refresh nodes={len(data.get('nodes') or {})}")
+        self._json(200, self._tree_payload(data, {}))
+
     # ---- member-id 探测 ----
 
     def _probe_member_id(self):
@@ -569,24 +667,28 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 # 启动
 # ---------------------------------------------------------------------------
 
-def make_server(host="127.0.0.1", port=8765):
+def make_server(host="127.0.0.1", port=8765, demo=False):
     token = secrets.token_urlsafe(24)
-    httpd = ConsoleServer((host, port), token)
+    httpd = ConsoleServer((host, port), token, demo=demo)
     return httpd
 
 
-def serve(host="127.0.0.1", port=8765, open_browser=True):
+def serve(host="127.0.0.1", port=8765, open_browser=True, demo=False):
     lark.ensure_path()
-    httpd = make_server(host, port)
+    httpd = make_server(host, port, demo=demo)
     real_port = httpd.server_address[1]
     url = f"http://127.0.0.1:{real_port}/?t={httpd.token}"
-    audit(f"console started port={real_port}")
+    audit(f"console started port={real_port} demo={demo} state={store.STATE_DIR}")
     # 显式 flush：stdout 被重定向到文件/管道时是块缓冲，
     # 不 flush 的话用户看不到那条带令牌的地址。
     print()
     print("  跨租户迁移控制台")
     print(f"  → {url}")
     print()
+    if demo:
+        print(f"  演示模式：事实文件取自 {store.STATE_DIR}")
+        print("  这里的勾选与状态都是构造数据，不会碰到真实迁移账本。")
+        print()
     print("  令牌已嵌入上面的地址，请用这条链接打开（直接访问根路径会被拒绝）。")
     print(f"  只监听 {host}，Ctrl+C 停止。")
     print(flush=True)

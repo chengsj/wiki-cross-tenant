@@ -1,6 +1,7 @@
 # 按选择同步（目录 / 文件级）· 设计方案
 
-> 状态：待评审，未开发
+> 状态：**范围选择已落地到 P2 页面**（`console/store.py` + 页面 2，勾选写进 `state/nodes.json`）；
+> 还差最后一根线——把勾选集翻译成 `share-copy.py --source-roots`，与 P3 执行入口一起做。
 > 关联：`docs/design-console.md`（控制台方案）；本文只讨论**同步范围**这一件事
 
 ---

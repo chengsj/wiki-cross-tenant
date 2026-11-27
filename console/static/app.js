@@ -1,4 +1,5 @@
-/* 跨租户迁移控制台 · 页面 1（账号与自检）
+/* 跨租户迁移控制台 · 前端
+   页面 1：账号与自检    页面 2：源端目录与勾选
    原生 JS，无框架、无构建。所有来自服务端的字符串都过 esc() 再插入 DOM。 */
 (function () {
   'use strict';
@@ -7,6 +8,18 @@
   var token = '';
   var state = null;
   var pollTimer = null;
+  var view = 'accounts';
+
+  // 目录页状态：只存「用户意图」，事实全部来自 /api/tree
+  var tree = {
+    payload: null,
+    flat: {},
+    collapsed: {},
+    filters: { status: '', q: '', type: '', trashed: false },
+    qTimer: null,
+    loading: false,
+    busy: false
+  };
 
   // ---------- 基础 ----------
 
@@ -17,6 +30,7 @@
   }
 
   function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
 
   function shortId(s) {
     s = String(s || '');
@@ -102,7 +116,22 @@
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
   }
 
-  // ---------- 渲染 ----------
+  // ---------- 视图切换 ----------
+
+  function switchView(v) {
+    view = v === 'tree' ? 'tree' : 'accounts';
+    $('#view-accounts').hidden = view !== 'accounts';
+    $('#view-tree').hidden = view !== 'tree';
+    $$('#tabs .tab').forEach(function (t) {
+      t.classList.toggle('active', t.dataset.view === view);
+    });
+    try { sessionStorage.setItem('wiki-console-view', view); } catch (e) {}
+    // 顺手同步到地址栏，方便直接分享「打开就是目录页」的链接
+    try { history.replaceState(null, '', location.pathname + location.search + '#' + view); } catch (e) {}
+    if (view === 'tree') loadTree(true);
+  }
+
+  // ---------- 页面 1 渲染 ----------
 
   function renderEnv(st) {
     var cli = st.cli || {};
@@ -115,9 +144,11 @@
     if (st.profile_error) {
       html += '<span class="pill warn" title="' + esc(st.profile_error) + '">读取账号列表异常</span>';
     }
+    if (st.demo) {
+      html += '<span class="pill warn" title="事实文件来自 state/demo">演示数据</span>';
+    }
     $('#env').innerHTML = html;
     $('#acc-path').textContent = '账号映射：' + (st.acc_path || '');
-    $('#ver').textContent = '迁移逻辑复用 share-copy.py';
   }
 
   function scopeLine(a) {
@@ -201,10 +232,7 @@
 
   function renderCards(st) {
     var list = st.accounts || [];
-    if (!list.length) {
-      $('#cards').innerHTML = '';
-      return;
-    }
+    if (!list.length) { $('#cards').innerHTML = ''; return; }
     $('#cards').innerHTML = list.map(cardHTML).join('');
   }
 
@@ -223,7 +251,7 @@
     el.innerHTML = h;
   }
 
-  // ---------- 加载 ----------
+  // ---------- 页面 1 加载 ----------
 
   function load() {
     return api('/api/state').then(function (st) {
@@ -244,8 +272,6 @@
       throw e;
     });
   }
-
-  // ---------- 添加账号 ----------
 
   function createAccount(btn) {
     var appId = $('#f-app-id').value.trim();
@@ -366,8 +392,6 @@
       });
   }
 
-  // ---------- 权限明细 ----------
-
   function showScopes(profile) {
     var acc = (state.accounts || []).filter(function (a) { return a.profile === profile; })[0];
     if (!acc || !acc.scope_report) { toast('还没有权限数据，请先登录', 'err'); return; }
@@ -404,15 +428,11 @@
     openModal('权限 · ' + acc.display_name + '（' + r.granted + '/' + r.total + '）', h, foot);
   }
 
-  // ---------- member-id 探测 ----------
-
   function probe(profile) {
-    var src = null;
     var tgt = (state.accounts || []).filter(function (a) { return a.profile === profile; })[0];
     var sources = (state.accounts || []).filter(function (a) { return a.role === 'source'; });
     if (!sources.length) { toast('请先添加并指定一个「源租户」账号', 'err'); return; }
-    src = sources[0];
-
+    var src = sources[0];
     if (!src.space_id) { toast('请先填源端账号的 Space ID', 'err'); return; }
 
     openModal('探测目标用户在源租户的 open_id',
@@ -453,6 +473,295 @@
     });
   }
 
+  // ============================================================
+  // 页面 2 · 目录
+  // ============================================================
+
+  var TYPE_LABEL = {
+    docx: 'docx', sheet: 'sheet', bitable: 'bitable', file: 'file',
+    slides: 'slides', mindnote: 'mindnote', doc: 'doc'
+  };
+
+  function fmtTime(v) {
+    var n = Number(v);
+    if (!v || !isFinite(n) || n <= 0) return '—';
+    var d = new Date(n * 1000);
+    var p = function (x) { return (x < 10 ? '0' : '') + x; };
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function treeQuery() {
+    var f = tree.filters;
+    var qs = [];
+    if (f.status) qs.push('status=' + encodeURIComponent(f.status));
+    if (f.q) qs.push('q=' + encodeURIComponent(f.q));
+    if (f.type) qs.push('type=' + encodeURIComponent(f.type));
+    if (f.trashed) qs.push('trashed=1');
+    return qs.length ? '?' + qs.join('&') : '';
+  }
+
+  function indexFlat(nodes) {
+    tree.flat = {};
+    (function walk(list) {
+      list.forEach(function (n) {
+        tree.flat[n.token] = n;
+        walk(n.children || []);
+      });
+    })(nodes || []);
+  }
+
+  function loadTree(force) {
+    if (tree.loading) return Promise.resolve();
+    if (tree.payload && !force) return Promise.resolve();
+    tree.loading = true;
+    var body = $('#tree-body');
+    if (body && !tree.payload) body.innerHTML = '<div class="tree-loading"><span class="spinner"></span> 读取源端目录…</div>';
+
+    return api('/api/tree' + treeQuery()).then(function (p) {
+      tree.payload = p;
+      indexFlat(p.tree);
+      renderTree();
+    }).catch(function (e) {
+      toast('读取目录失败：' + e.message, 'err');
+      if (body) body.innerHTML = '<div class="tree-empty">读取失败：' + esc(e.message) + '</div>';
+    }).then(function () { tree.loading = false; });
+  }
+
+  function chipHTML(key, label, count, active, staticChip) {
+    return '<button class="chip' + (active ? ' on' : '') + (staticChip ? ' static' : '') + '"'
+      + (staticChip ? '' : ' data-action="tree-filter" data-status="' + esc(key) + '"')
+      + '>' + (label ? '<span>' + esc(label) + '</span>' : '')
+      + '<b>' + count + '</b></button>';
+  }
+
+  function renderStats() {
+    var p = tree.payload;
+    var s = p.summary || {};
+    var f = tree.filters;
+    // 墓碑默认不显示，所以「共」不能把它算进去，否则 30 与列出的 29 对不上
+    var visibleTotal = (s.total || 0) - (f.trashed ? 0 : (s.trashed || 0));
+    var filtered = !!(f.status || f.q || f.type);
+    var h = chipHTML('', '共', visibleTotal, !f.status);
+    h += chipHTML('actionable', '待处理', s.actionable || 0, f.status === 'actionable');
+    h += chipHTML('synced', '已同步', s.synced || 0, f.status === 'synced');
+    h += chipHTML('stale', '源端有更新', s.stale || 0, f.status === 'stale');
+    h += chipHTML('pending', '未同步', s.pending || 0, f.status === 'pending');
+    h += chipHTML('failed', '失败', s.failed || 0, f.status === 'failed');
+    h += chipHTML('skipped', '已跳过', s.skipped || 0, f.status === 'skipped');
+    if (s.trashed) h += chipHTML('trashed', '已删除', s.trashed, f.status === 'trashed');
+    if (filtered && p.matched !== undefined) {
+      h += '<span class="muted">筛选命中 ' + p.matched + ' 个'
+         + (f.status !== 'trashed' && !f.trashed ? '（不含已删除）' : '') + '</span>';
+    }
+    $('#tree-stats').innerHTML = h;
+  }
+
+  function renderTypes() {
+    var sel = $('#tree-type');
+    var types = (tree.payload && tree.payload.types) || {};
+    var cur = tree.filters.type;
+    var h = '<option value="">全部类型</option>';
+    Object.keys(types).forEach(function (t) {
+      h += '<option value="' + esc(t) + '">' + esc(TYPE_LABEL[t] || t) + '（' + types[t] + '）</option>';
+    });
+    sel.innerHTML = h;
+    sel.value = cur;
+  }
+
+  function statusHTML(n) {
+    return '<span class="st ' + esc(n.status) + '"><i class="dot"></i>' + esc(n.status_label || n.status) + '</span>';
+  }
+
+  function rowHTML(n) {
+    var hasKids = (n.children || []).length > 0;
+    var collapsed = !!tree.collapsed[n.token];
+    var cls = 'tree-row' + (hasKids ? ' dir' : '') + (n.selected ? ' sel' : '')
+      + (n.status === 'skipped' || n.status === 'trashed' ? ' dim' : '');
+
+    // 缩进做在整行上（连勾选框一起右移），父子关系才一眼看得出；
+    // 只缩进名字会跟勾选框对不齐，看着像同一层
+    var h = '<div class="' + cls + '" data-token="' + esc(n.token) + '"'
+          + ' style="padding-left:' + (14 + n.view_depth * 18) + 'px">';
+
+    // 勾选：trashed 不参与
+    h += '<div class="c-chk">';
+    if (n.status !== 'trashed') {
+      h += '<input type="checkbox" data-action="tree-select" data-token="' + esc(n.token) + '"'
+         + (n.selected ? ' checked' : '')
+         + (n.check === 'part' ? ' data-indet="1"' : '')
+         + ' aria-label="选择 ' + esc(n.title) + '">';
+    }
+    h += '</div>';
+
+    h += '<div class="c-name">';
+    if (hasKids) {
+      h += '<button class="caret' + (collapsed ? ' collapsed' : '') + '"'
+         + ' data-action="tree-toggle" data-token="' + esc(n.token) + '"'
+         + ' aria-label="' + (collapsed ? '展开' : '收起') + '"></button>';
+    } else {
+      h += '<span class="caret ph"></span>';
+    }
+    h += '<span class="name-txt" title="' + esc(n.title) + '">'
+       + (n.status === 'trashed' ? '<span class="strike">' : '')
+       + esc(n.title)
+       + (n.status === 'trashed' ? '</span>' : '')
+       + '</span>';
+    h += '</div>';
+
+    h += '<div class="c-type">' + esc(TYPE_LABEL[n.obj_type] || n.obj_type || '—') + '</div>';
+    h += '<div class="c-time">' + esc(fmtTime(n.src_edit_time)) + '</div>';
+    h += '<div class="c-status" title="' + esc(n.reason || '') + '">' + statusHTML(n) + '</div>';
+
+    h += '<div class="c-act">';
+    h += n.obj_token
+      ? '<a class="lnk" target="_blank" rel="noreferrer noopener" href="' + esc(srcUrl(n)) + '">源</a>'
+      : '<span class="lnk off">源</span>';
+    h += n.dst_node_token
+      ? '<a class="lnk" target="_blank" rel="noreferrer noopener" href="' + esc(dstUrl(n)) + '">目标</a>'
+      : '<span class="lnk off">目标</span>';
+    if (n.status !== 'trashed') {
+      h += '<button class="lnk" data-action="tree-skip" data-token="' + esc(n.token) + '"'
+         + ' data-skip="' + (n.skipped ? '0' : '1') + '">' + (n.skipped ? '恢复' : '跳过') + '</button>';
+    }
+    h += '</div>';
+
+    h += '</div>';
+
+    if (hasKids && !collapsed) {
+      n.children.forEach(function (c) { h += rowHTML(c); });
+    }
+    return h;
+  }
+
+  function srcUrl(n) {
+    var d = (tree.payload.meta || {}).src_domain || '';
+    return d ? 'https://' + d + '/wiki/' + n.token : '#';
+  }
+
+  function dstUrl(n) {
+    var d = (tree.payload.meta || {}).dst_domain || '';
+    return d ? 'https://' + d + '/wiki/' + n.dst_node_token : '#';
+  }
+
+  function renderFoot() {
+    var s = (tree.payload && tree.payload.summary) || {};
+    var sel = s.selected || 0;
+    var dirs = s.selected_dirs || 0;
+    var docs = s.selected_docs || 0;
+    var h = '';
+    if (!sel) {
+      h += '<span class="muted">还没有勾选任何内容</span>';
+    } else {
+      h += '<span>已选 <b>' + sel + '</b> 项';
+      if (dirs) h += '（' + docs + ' 篇文档 · ' + dirs + ' 个目录）';
+      h += '</span>';
+      var minutes = Math.max(1, Math.round(sel * 4 / 60));
+      h += '<span class="muted">按每篇约 4 秒估算，约 ' + minutes + ' 分钟</span>';
+    }
+    h += '<span class="grow"></span>';
+    h += '<button class="btn primary" disabled title="执行能力在 P3 实现，这一页先只做范围与状态">开始同步</button>';
+    $('#tree-foot').innerHTML = h;
+  }
+
+  function renderTree() {
+    var p = tree.payload;
+    if (!p) return;
+
+    $('#tree-nofacts').hidden = !!p.has_facts;
+    $('#tree-main').hidden = !p.has_facts;
+    if (!p.has_facts) return;
+
+    renderStats();
+    renderTypes();
+
+    var body = $('#tree-body');
+    var scroller = body.scrollTop;
+    var rows = (p.tree || []).map(rowHTML).join('');
+    body.innerHTML = rows;
+    body.scrollTop = scroller;
+    $('#tree-empty').hidden = !!rows;
+
+    // 半选态只能用 DOM 属性设置
+    $$('#tree-body input[data-indet="1"]').forEach(function (el) { el.indeterminate = true; });
+
+    renderFoot();
+  }
+
+  function applyStates(states) {
+    Object.keys(states || {}).forEach(function (t) {
+      var n = tree.flat[t];
+      if (!n) return;
+      var s = states[t];
+      for (var k in s) {
+        if (Object.prototype.hasOwnProperty.call(s, k)) n[k] = s[k];
+      }
+    });
+  }
+
+  function selectNode(token, selected) {
+    var n = tree.flat[token];
+    if (!n || tree.busy) return;
+    tree.busy = true;
+    api('/api/tree/select', {
+      method: 'POST',
+      body: { tokens: [token], selected: selected, subtree: (n.children || []).length > 0 }
+    }).then(function (r) {
+      applyStates(r.states);
+      tree.payload.summary = r.summary;
+      renderTree();
+    }).catch(function (e) {
+      toast('保存选择失败：' + e.message, 'err');
+      renderTree();                            // 回滚到服务端的真相
+    }).then(function () { tree.busy = false; });
+  }
+
+  function skipNode(token) {
+    var n = tree.flat[token];
+    if (!n || tree.busy) return;
+    tree.busy = true;
+    api('/api/tree/skip', {
+      method: 'POST',
+      body: { token: token, skipped: !n.skipped }
+    }).then(function (r) {
+      applyStates(r.states);
+      tree.payload.summary = r.summary;
+      renderTree();
+      toast(r.skipped ? '已跳过，不会出现在下次同步里' : '已恢复', 'ok');
+    }).catch(function (e) {
+      toast('操作失败：' + e.message, 'err');
+    }).then(function () { tree.busy = false; });
+  }
+
+  function refreshTree(btn) {
+    busy(btn, true);
+    api('/api/tree/refresh', { method: 'POST' })
+      .then(function (p) {
+        tree.payload = p;
+        indexFlat(p.tree);
+        renderTree();
+        toast('已按最新的源树与账本重算状态', 'ok');
+      })
+      .catch(function (e) { toast('刷新失败：' + e.message, 'err'); })
+      .then(function () { busy(btn, false); });
+  }
+
+  function setFilter(patch) {
+    var f = tree.filters;
+    Object.keys(patch).forEach(function (k) { f[k] = patch[k]; });
+    tree.payload = null;                       // 强制重取（筛选在服务端做）
+    loadTree(true);
+  }
+
+  function expandAll(collapsed) {
+    tree.collapsed = {};
+    if (collapsed) {
+      Object.keys(tree.flat).forEach(function (t) {
+        if ((tree.flat[t].children || []).length) tree.collapsed[t] = true;
+      });
+    }
+    renderTree();
+  }
+
   // ---------- 事件 ----------
 
   function patchField(profile, field, value) {
@@ -470,11 +779,9 @@
     var profile = btn.dataset.profile || '';
 
     if (action === 'close-modal') { closeModal(); return; }
-
+    if (action === 'switch-view') { switchView(btn.dataset.view); return; }
     if (action === 'create-account') { createAccount(btn); return; }
-
     if (action === 'login') { startLogin(profile, false); return; }
-
     if (action === 'login-missing') { closeModal(); startLogin(profile, true); return; }
 
     if (action === 'logout') {
@@ -502,7 +809,6 @@
     }
 
     if (action === 'show-scopes') { showScopes(profile); return; }
-
     if (action === 'probe') { probe(profile); return; }
 
     if (action === 'save-member') {
@@ -525,12 +831,54 @@
       }
       return;
     }
+
+    // ---- 目录页 ----
+
+    if (action === 'tree-toggle') {
+      var tok = btn.dataset.token;
+      if (tree.collapsed[tok]) delete tree.collapsed[tok];
+      else tree.collapsed[tok] = true;
+      renderTree();
+      return;
+    }
+
+    if (action === 'tree-filter') {
+      var st = btn.dataset.status;
+      setFilter({ status: tree.filters.status === st ? '' : st });
+      return;
+    }
+
+    if (action === 'tree-skip') { skipNode(btn.dataset.token); return; }
+    if (action === 'tree-refresh') { refreshTree(btn); return; }
+    if (action === 'tree-expand') { expandAll(false); return; }
+    if (action === 'tree-collapse') { expandAll(true); return; }
+
+    if (action === 'tree-demo-hint') {
+      var box = $('#tree-demo-hint');
+      if (box) box.hidden = !box.hidden;
+      return;
+    }
   });
 
   document.addEventListener('change', function (ev) {
     var el = ev.target;
-    if (!el.dataset || !el.dataset.field || !el.dataset.profile) return;
-    patchField(el.dataset.profile, el.dataset.field, el.value.trim());
+
+    if (el.dataset && el.dataset.action === 'tree-select') {
+      selectNode(el.dataset.token, el.checked);
+      return;
+    }
+    if (el.id === 'tree-type') { setFilter({ type: el.value }); return; }
+    if (el.id === 'tree-trashed') { setFilter({ trashed: el.checked }); return; }
+    if (el.dataset && el.dataset.field && el.dataset.profile) {
+      patchField(el.dataset.profile, el.dataset.field, el.value.trim());
+    }
+  });
+
+  document.addEventListener('input', function (ev) {
+    if (ev.target.id !== 'tree-q') return;
+    var v = ev.target.value;
+    clearTimeout(tree.qTimer);
+    tree.qTimer = setTimeout(function () { setFilter({ q: v.trim() }); }, 220);
   });
 
   document.addEventListener('keydown', function (ev) {
@@ -549,5 +897,20 @@
     $('#content').hidden = true;
     return;
   }
-  load().catch(function () {});
+
+  // 恢复上次所在的页面；没有账号时直接进目录页（新用户更想看「有哪些文档」）
+  var saved = (location.hash || '').replace('#', '');
+  if (saved !== 'tree' && saved !== 'accounts') {
+    saved = '';
+    try { saved = sessionStorage.getItem('wiki-console-view') || ''; } catch (e) {}
+  }
+
+  load().then(function (st) {
+    var initial = saved === 'tree' || saved === 'accounts'
+      ? saved
+      : ((st.accounts || []).length ? 'accounts' : 'tree');
+    switchView(initial);
+  }).catch(function () {
+    switchView('accounts');
+  });
 })();

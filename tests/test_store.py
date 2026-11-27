@@ -275,8 +275,8 @@ def test_persistence():
         assert store.load_nodes() == {"nodes": {}, "reconciled_at": "", "space": {}}
 
         # set_selected 在坏文件上不崩
-        n = store.set_selected(["A"], True)
-        assert n == 0
+        res = store.set_selected(["A"], True)
+        assert res["changed"] == 0
     finally:
         store.NODES_PATH = old_path
     return "读写往返一致；坏文件回退空结构"
@@ -289,7 +289,8 @@ def test_selection_api():
     store.NODES_PATH = os.path.join(tmp, "nodes.json")
     try:
         store.save_nodes(build())
-        assert store.set_selected(["A", "B"], True) == 2
+        res = store.set_selected(["A", "B"], True)
+        assert res["touched"] == 2, res           # A/B 本来就默认勾选，changed 可能为 0
         d = store.load_nodes()
         assert d["nodes"]["A"]["selected"] is True
         assert d["nodes"]["B"]["selected"] is True

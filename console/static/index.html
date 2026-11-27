@@ -14,6 +14,10 @@
     <span class="dot"></span>
     <h1>跨租户迁移控制台</h1>
   </div>
+  <nav class="tabs" id="tabs">
+    <button class="tab" data-action="switch-view" data-view="accounts">账号</button>
+    <button class="tab" data-action="switch-view" data-view="tree">目录</button>
+  </nav>
   <div class="env" id="env"></div>
 </header>
 
@@ -32,73 +36,148 @@
 
   <div id="content" hidden>
 
-    <!-- 未纳管的 profile -->
-    <section class="banner" id="orphans" hidden></section>
+    <!-- ================= 页面 1 · 账号 ================= -->
+    <section id="view-accounts" hidden>
 
-    <!-- 账号区 -->
-    <section class="section-head">
-      <h2>账号</h2>
-      <p class="muted">
-        源租户负责「读」，目标租户负责「写」。两端的 App 不是同一个应用，
-        Secret 只写入 <code>lark-cli</code>，控制台不保存、不回显。
-      </p>
+      <!-- 未纳管的 profile -->
+      <section class="banner" id="orphans" hidden></section>
+
+      <section class="section-head">
+        <h2>账号</h2>
+        <p class="muted">
+          源租户负责「读」，目标租户负责「写」。两端的 App 不是同一个应用，
+          Secret 只写入 <code>lark-cli</code>，控制台不保存、不回显。
+        </p>
+      </section>
+
+      <div class="cards" id="cards"></div>
+
+      <section class="panel" id="add-panel">
+        <div class="panel-head">
+          <h3>添加账号</h3>
+          <p class="muted">
+            对应命令行 <code>lark-cli config init</code>。App ID / Secret 在飞书开放平台
+            →「凭证与基础信息」里取。
+          </p>
+        </div>
+
+        <div class="form-grid">
+          <label>
+            <span>App ID <em>*</em></span>
+            <input id="f-app-id" placeholder="cli_a1b2c3d4e5f6g7h8" autocomplete="off" spellcheck="false">
+          </label>
+          <label>
+            <span>App Secret <em>*</em></span>
+            <input id="f-secret" type="password" placeholder="只在提交瞬间经过内存" autocomplete="new-password">
+          </label>
+          <label>
+            <span>显示名</span>
+            <input id="f-name" placeholder="例如 seewo / xupt" autocomplete="off">
+          </label>
+          <label>
+            <span>角色</span>
+            <select id="f-role">
+              <option value="">稍后指定</option>
+              <option value="source">源租户（迁出）</option>
+              <option value="target">目标租户（迁入）</option>
+            </select>
+          </label>
+          <label>
+            <span>Space ID</span>
+            <input id="f-space" placeholder="知识库 settings 页可见，可后填" autocomplete="off">
+          </label>
+          <label>
+            <span>域名</span>
+            <input id="f-domain" placeholder="xxx.feishu.cn" autocomplete="off">
+          </label>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn primary" data-action="create-account">写入并继续</button>
+          <span class="hint" id="add-hint"></span>
+        </div>
+
+        <details class="tips">
+          <summary>Secret 保存后还能查看吗？</summary>
+          <p>
+            不能。飞书 CLI 把 Secret 存进系统安全存储，配置文件里只有引用。控制台因此
+            <strong>只写不读</strong>：要更换就重新填一次，留空则保持原值不动。
+          </p>
+        </details>
+      </section>
     </section>
 
-    <div class="cards" id="cards"></div>
+    <!-- ================= 页面 2 · 目录 ================= -->
+    <section id="view-tree" hidden>
 
-    <!-- 添加账号 -->
-    <section class="panel" id="add-panel">
-      <div class="panel-head">
-        <h3>添加账号</h3>
+      <section class="section-head">
+        <h2>源端目录</h2>
         <p class="muted">
-          对应命令行 <code>lark-cli config init</code>。App ID / Secret 在飞书开放平台
-          →「凭证与基础信息」里取。
+          勾选要同步的目录或文档。勾目录 = 连同其下全部子节点，且以后新增的文档会自动跟着迁；
+          只勾单个文件 = 仅这一篇。取消勾选<strong>不会删除</strong>目标端已有副本，只停止更新。
+        </p>
+      </section>
+
+      <!-- 无事实数据时的引导 -->
+      <section class="panel blocked" id="tree-nofacts" hidden>
+        <h2>还没有源端目录快照</h2>
+        <p>页面 2 的数据来自 <code>state/source-tree.json</code>，也就是上一次扫描源端知识库的结果。</p>
+        <p class="muted">
+          想先看界面长什么样：用 <code>python sync-console.py --demo</code> 启动，
+          会用构造数据填满这一页，不碰真实迁移账本。
+        </p>
+        <div class="form-actions">
+          <button class="btn" data-action="tree-demo-hint">怎么生成真实快照</button>
+        </div>
+        <div id="tree-demo-hint" class="hint" hidden>
+          真实快照由 <code>share-copy.py</code> 在扫描阶段写入：先完成页面 1 的两端账号与权限，
+          再执行一次同步（P3 会做成按钮，现在是命令行 <code>python share-copy.py --help</code>）。
+        </div>
+      </section>
+
+      <div id="tree-main" hidden>
+
+        <div class="tree-stats" id="tree-stats"></div>
+
+        <div class="panel tree-panel">
+          <div class="tree-toolbar">
+            <div class="search-box">
+              <input id="tree-q" placeholder="搜索标题…" autocomplete="off">
+            </div>
+            <select id="tree-type" title="按类型筛选">
+              <option value="">全部类型</option>
+            </select>
+            <label class="switch">
+              <input type="checkbox" id="tree-trashed">
+              <span>含已删除</span>
+            </label>
+            <span class="grow"></span>
+            <button class="btn sm ghost" data-action="tree-collapse">收起全部</button>
+            <button class="btn sm ghost" data-action="tree-expand">展开全部</button>
+            <button class="btn sm" data-action="tree-refresh">重新扫描结果</button>
+          </div>
+
+          <div class="tree-head">
+            <span class="c-chk"></span>
+            <span class="c-name">名称</span>
+            <span class="c-type">类型</span>
+            <span class="c-time">源端更新</span>
+            <span class="c-status">状态</span>
+            <span class="c-act">操作</span>
+          </div>
+
+          <div class="tree-body" id="tree-body"></div>
+          <div class="tree-empty" id="tree-empty" hidden>没有命中筛选的节点</div>
+
+          <div class="tree-foot" id="tree-foot"></div>
+        </div>
+
+        <p class="muted tree-legend">
+          状态口径：已同步 = 目标端与源端编辑时间一致；源端有更新 = 迁过但源端又改过；
+          未同步 = 还没迁；失败 = 上次运行没成功。<strong>执行能力在 P3</strong>，
+          这一页目前只负责看清范围与状态。
         </p>
       </div>
-
-      <div class="form-grid">
-        <label>
-          <span>App ID <em>*</em></span>
-          <input id="f-app-id" placeholder="cli_a1b2c3d4e5f6g7h8" autocomplete="off" spellcheck="false">
-        </label>
-        <label>
-          <span>App Secret <em>*</em></span>
-          <input id="f-secret" type="password" placeholder="只在提交瞬间经过内存" autocomplete="new-password">
-        </label>
-        <label>
-          <span>显示名</span>
-          <input id="f-name" placeholder="例如 seewo / xupt" autocomplete="off">
-        </label>
-        <label>
-          <span>角色</span>
-          <select id="f-role">
-            <option value="">稍后指定</option>
-            <option value="source">源租户（迁出）</option>
-            <option value="target">目标租户（迁入）</option>
-          </select>
-        </label>
-        <label>
-          <span>Space ID</span>
-          <input id="f-space" placeholder="知识库 settings 页可见，可后填" autocomplete="off">
-        </label>
-        <label>
-          <span>域名</span>
-          <input id="f-domain" placeholder="xxx.feishu.cn" autocomplete="off">
-        </label>
-      </div>
-
-      <div class="form-actions">
-        <button class="btn primary" data-action="create-account">写入并继续</button>
-        <span class="hint" id="add-hint"></span>
-      </div>
-
-      <details class="tips">
-        <summary>Secret 保存后还能查看吗？</summary>
-        <p>
-          不能。飞书 CLI 把 Secret 存进系统安全存储，配置文件里只有引用。控制台因此
-          <strong>只写不读</strong>：要更换就重新填一次，留空则保持原值不动。
-        </p>
-      </details>
     </section>
 
     <footer class="foot">
@@ -106,7 +185,7 @@
       <span class="sep">·</span>
       <span>只监听 127.0.0.1</span>
       <span class="sep">·</span>
-      <span id="ver"></span>
+      <span>迁移逻辑复用 share-copy.py</span>
     </footer>
 
   </div>

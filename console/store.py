@@ -23,6 +23,7 @@
 
 import json
 import os
+import re
 import sys
 import tempfile
 from datetime import datetime
@@ -35,6 +36,20 @@ STATE_DIR = os.path.join(ROOT, "state")
 TREE_PATH = os.path.join(STATE_DIR, "source-tree.json")
 MAPPING_PATH = os.path.join(STATE_DIR, "mapping.json")
 NODES_PATH = os.path.join(STATE_DIR, "nodes.json")
+
+
+def set_state_dir(path):
+    """切换事实文件所在目录。
+
+    演示数据必须能跟真实 state/ 完全隔离 —— 否则「跑个样例」会把
+    真实库的 mapping.json 覆盖掉，那是不可逆的事故。
+    """
+    global STATE_DIR, TREE_PATH, MAPPING_PATH, NODES_PATH
+    STATE_DIR = os.path.abspath(path)
+    TREE_PATH = os.path.join(STATE_DIR, "source-tree.json")
+    MAPPING_PATH = os.path.join(STATE_DIR, "mapping.json")
+    NODES_PATH = os.path.join(STATE_DIR, "nodes.json")
+    return STATE_DIR
 
 STATUS_LABEL = {
     "pending": "未同步",
@@ -252,6 +267,48 @@ def refresh(now=None):
     return data
 
 
+def ready(now=None):
+    """取当前视图；nodes.json 不存在就先派生一次。
+
+    「第一次打开页面什么都没看到」是最常见的困惑，所以不要求用户先跑命令。
+    """
+    data = load_nodes()
+    if not (data.get("nodes") or {}):
+        tree = read_json(TREE_PATH, {})
+        if tree.get("nodes"):
+            data = refresh(now=now)
+    return data
+
+
+def has_facts():
+    """是否已经有可派生的事实文件（source-tree.json 非空）。"""
+    tree = read_json(TREE_PATH, {}) or {}
+    return bool(tree.get("nodes"))
+
+
+def obj_types(data):
+    """树里出现过的类型 → 篇数，供类型筛选下拉使用。"""
+    counts = {}
+    for n in ((data or {}).get("nodes") or {}).values():
+        t = n.get("obj_type") or ""
+        if t:
+            counts[t] = counts.get(t, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def space_meta(data):
+    data = data or {}
+    return {
+        "src_space": (data.get("space") or {}).get("src") or "",
+        "dst_space": (data.get("space") or {}).get("dst") or "",
+        "src_domain": data.get("src_domain") or "",
+        "dst_domain": data.get("dst_domain") or "",
+        "tree_scanned_at": data.get("tree_scanned_at") or "",
+        "reconciled_at": data.get("reconciled_at") or "",
+        "state_dir": STATE_DIR,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 视图聚合
 # ---------------------------------------------------------------------------
@@ -265,6 +322,9 @@ def summary(data):
     counts["total"] = len(nodes)
     counts["actionable"] = sum(counts.get(k, 0) for k in ACTIONABLE)
     counts["selected"] = sum(1 for n in nodes.values() if n.get("selected"))
+    counts["selected_dirs"] = sum(1 for n in nodes.values()
+                                  if n.get("selected") and n.get("has_child"))
+    counts["selected_docs"] = counts["selected"] - counts["selected_dirs"]
     return counts
 
 
@@ -302,20 +362,219 @@ def build_tree_view(data, only=None):
 
 
 # ---------------------------------------------------------------------------
+# 树形关系（父子、子树、半选态）
+# ---------------------------------------------------------------------------
+
+def children_index(data):
+    """{parent_token: [child_token, ...]}。按源端顺序排序，界面直接照着渲染。"""
+    nodes = (data or {}).get("nodes") or {}
+    kids = {}
+    for token, n in nodes.items():
+        p = n.get("parent") or ""
+        kids.setdefault(p, []).append(token)
+    for p in kids:
+        kids[p].sort(key=lambda t: _sort_key(nodes[t]))
+    return kids
+
+
+def subtree_tokens(data, token):
+    """token 自身 + 全部子孙。带 visited 防环（父指针脏数据时会成环）。"""
+    nodes = (data or {}).get("nodes") or {}
+    if token not in nodes:
+        return []
+    kids = children_index(data)
+    out, stack, seen = [], [token], set()
+    while stack:
+        t = stack.pop()
+        if t in seen:
+            continue
+        seen.add(t)
+        out.append(t)
+        stack.extend(kids.get(t, []))
+    return out
+
+
+def subtree_stats(data):
+    """{token: {"selected": n, "total": n, "actionable": n}}，含自身和全部子孙。
+
+    前端据此画半选态（◐）。必须基于**全量**节点算 —— 若按筛选后的可见集算，
+    「父节点显示全选、实际只选了一半」这种坑就会出现。
+    """
+    nodes = (data or {}).get("nodes") or {}
+    kids = children_index(data)
+    memo = {}
+
+    def calc(t, guard):
+        if t in memo:
+            return memo[t]
+        if t in guard:                             # 环：不计
+            return {"selected": 0, "total": 0, "actionable": 0}
+        guard.add(t)
+        n = nodes[t]
+        acc = {"selected": 1 if n.get("selected") else 0,
+               "total": 1,
+               "actionable": 1 if n.get("status") in ACTIONABLE else 0}
+        for k in kids.get(t, []):
+            sub = calc(k, guard)
+            for key in acc:
+                acc[key] += sub[key]
+        guard.discard(t)
+        memo[t] = acc
+        return acc
+
+    return {t: calc(t, set()) for t in nodes}
+
+
+def annotate(data, stats=None):
+    """给每个节点补 agg（子树统计）与 check（全选 / 半选 / 未选）。"""
+    stats = stats if stats is not None else subtree_stats(data)
+    nodes = (data or {}).get("nodes") or {}
+    out = {}
+    for token, n in nodes.items():
+        agg = stats.get(token) or {"selected": 0, "total": 1, "actionable": 0}
+        own = 1 if n.get("selected") else 0
+        if own and agg["selected"] >= agg["total"]:
+            check = "all"
+        elif agg["selected"] > 0:
+            check = "part"
+        else:
+            check = "none"
+        item = dict(n)
+        item["token"] = token
+        item["agg"] = agg
+        item["check"] = check
+        out[token] = item
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 筛选
+# ---------------------------------------------------------------------------
+
+STATUS_FILTERS = {
+    "actionable": ACTIONABLE,
+    "all": tuple(STATUS_LABEL),
+}
+
+
+def _status_set(status):
+    """把 'actionable' / 'stale,failed' / '' 解析成状态集合；空表示不过滤。"""
+    if not status:
+        return None
+    raw = str(status).strip()
+    if not raw:
+        return None
+    if raw in STATUS_FILTERS:
+        return set(STATUS_FILTERS[raw])
+    return {s for s in re.split(r"[,;\s]+", raw) if s}
+
+
+def select_filtered(data, *, status=None, q="", obj_type="", trashed=False):
+    """按状态 / 标题关键字 / 类型过滤，返回一份只有命中节点的 data。
+
+    已删除节点默认不出现：它们是「源端已经没了」的墓碑，混在正常树里
+    会让「共 N 篇」这个数字对不上源端。
+    """
+    nodes = (data or {}).get("nodes") or {}
+    wanted = _status_set(status)
+    kw = (q or "").strip().lower()
+    otype = (obj_type or "").strip()
+
+    keep = {}
+    for token, n in nodes.items():
+        if n.get("status") == "trashed" and not trashed:
+            continue
+        if wanted is not None and n.get("status") not in wanted:
+            continue
+        if kw and kw not in str(n.get("title") or "").lower():
+            continue
+        if otype and n.get("obj_type") != otype:
+            continue
+        keep[token] = n
+    return {**data, "nodes": keep}
+
+
+def build_view(data, *, status=None, q="", obj_type="", trashed=False):
+    """筛选 + 嵌套 + 补 agg/check。返回 (roots, matched_count)。"""
+    full = annotate(data)
+    picked = select_filtered(data, status=status, q=q, obj_type=obj_type, trashed=trashed)
+    keep = set((picked.get("nodes") or {}).keys())
+
+    kids = children_index(data)
+    roots = []
+    for token in (data.get("nodes") or {}):
+        if token not in keep:
+            continue
+        p = (data["nodes"][token].get("parent") or "")
+        if not p or p not in keep:
+            roots.append(token)
+    roots.sort(key=lambda t: _sort_key(data["nodes"][t]))
+
+    def build(token, depth):
+        item = dict(full[token])
+        item["view_depth"] = depth
+        item["children"] = [build(k, depth + 1) for k in kids.get(token, []) if k in keep]
+        return item
+
+    return [build(t, 0) for t in roots], len(keep)
+
+
+# ---------------------------------------------------------------------------
 # 用户选择
 # ---------------------------------------------------------------------------
 
-def set_selected(tokens, selected=True):
-    """批量勾选/取消。只改用户字段，不碰状态。"""
+def _rederive(n):
+    """把用户字段改完后重算状态（取消跳过时用得到）。
+
+    不能简单写死成 pending —— 节点可能早就迁过，源端也可能又改过，
+    必须回到 derive_status 那条唯一口径上。
+    """
+    status, reason = derive_status(
+        in_mapping=bool(n.get("in_mapping")),
+        src_edit=n.get("src_edit_time"),
+        synced_edit=n.get("synced_edit_time"),
+        has_new_failure=bool(n.get("error")),
+        skipped=bool(n.get("skipped")),
+        trashed=n.get("status") == "trashed",
+    )
+    n["status"] = status
+    n["status_label"] = STATUS_LABEL.get(status, status)
+    n["reason"] = reason
+
+
+def set_selected(tokens, selected=True, subtree=False):
+    """批量勾选/取消。只改用户字段，不碰状态。
+
+    subtree=True 时把每个 token 的子孙一起处理 —— 「勾父节点 = 全选子节点」
+    放在后端做，前端就不用先自己展开再提交，少一份可能对不上的清单。
+    """
     data = load_nodes()
     nodes = data.get("nodes") or {}
-    hit = 0
+    target = []
+    seen = set()
     for t in tokens:
-        if t in nodes:
-            nodes[t]["selected"] = bool(selected)
-            hit += 1
+        if t not in nodes:
+            continue
+        group = subtree_tokens(data, t) if subtree else [t]
+        for x in group:
+            if x not in seen:
+                seen.add(x)
+                target.append(x)
+
+    changed = 0
+    for t in target:
+        n = nodes[t]
+        if n.get("status") == "trashed":
+            continue                               # 墓碑节点不参与勾选
+        if bool(n.get("selected")) != bool(selected):
+            changed += 1
+        n["selected"] = bool(selected)
+        if selected and n.get("skipped"):
+            n["skipped"] = False
+            _rederive(n)
     save_nodes(data)
-    return hit
+    return {"changed": changed, "touched": len(target), "tokens": target,
+            "summary": summary(data)}
 
 
 def set_skipped(token, skipped=True):
@@ -329,6 +588,8 @@ def set_skipped(token, skipped=True):
         node["status_label"] = STATUS_LABEL["skipped"]
         node["reason"] = "用户主动排除"
         node["selected"] = False
+    else:
+        _rederive(node)
     save_nodes(data)
     return True
 
@@ -342,3 +603,33 @@ def selected_tokens(data=None):
     data = data if data is not None else load_nodes()
     return [t for t, n in (data.get("nodes") or {}).items()
             if n.get("selected") and n.get("status") not in ("skipped", "trashed")]
+
+
+def ancestors(data, token):
+    """自下而上的祖先链（不含自身）。父指针成环时停下。"""
+    nodes = (data or {}).get("nodes") or {}
+    out, seen, cur = [], {token}, token
+    while True:
+        p = (nodes.get(cur) or {}).get("parent") or ""
+        if not p or p not in nodes or p in seen:
+            return out
+        seen.add(p)
+        out.append(p)
+        cur = p
+
+
+def snapshot(data, tokens):
+    """只回传这批 token 及其祖先的状态，供前端局部刷新。
+
+    勾一下父节点就重传整棵树在 5000 篇的库上是不可接受的；
+    而祖先的半选态会跟着变，所以祖先必须一起带上。
+    """
+    full = annotate(data)
+    need = set()
+    for t in tokens:
+        if t in full:
+            need.add(t)
+            need.update(ancestors(data, t))
+    return {t: {k: full[t].get(k) for k in
+                ("selected", "skipped", "status", "status_label", "check", "agg")}
+            for t in need}

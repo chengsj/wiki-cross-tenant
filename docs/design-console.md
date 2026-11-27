@@ -557,7 +557,7 @@ from preflight import _SOURCE_SCOPES, _TARGET_SCOPES   # 单一来源，避免�
 |---|---|---|---|---|
 | **P0** 范围判定修复 | `bfs_sources` 多起点 + `parents` 三态判定 + 回归断言（见 [design-selection.md](./design-selection.md)） | **修掉现存误删缺陷**；命令行就能按任意组合选目录/文件 | 1.5 天 | ✅ 已完成 |
 | **P1** 账号与自检 | 页面 1 + `lark.py`；账号卡片（`profile list` + 归一化 `auth status`）、添加账号（`init` 包表单）、扫码登录（Device Flow 三段式）、权限自检 + 一键补齐、member-id 自动探测 | **一条命令都不用敲**：8 步前置 → 一个页面点完，secret 不进终端、scope 不用背 | 3 天 | ✅ 已完成（见 [console-usage.md](./console-usage.md)） |
-| **P2** 目录与选择 | 页面 2 + `store.py` reconcile；树形展示、状态色标、勾选（roots / explicit）、筛选 | 问题 4 解决；能看清哪篇落后、能只同步想同步的 | 3 天 | 未开始 |
+| **P2** 目录与选择 | 页面 2 + `store.py` reconcile；树形展示、状态色标、勾选（roots / explicit）、筛选 | 问题 4 解决；能看清哪篇落后、能只同步想同步的 | 3 天 | ✅ 已完成（构造数据可跑通，见 [console-usage.md](./console-usage.md)） |
 | **P3** 执行与日志 | 页面 3 + 4；SSE 日志、`events.jsonl`、失败重试 | 问题 3 解决；闭环成型 | 3 天 | 未开始 |
 | **P4** 增强 | 导出 CSV、定时同步、多组源/目标并存、`prune` 清理 | 长期运维便利 | 2.5 天 | 未开始 |
 
@@ -572,6 +572,19 @@ from preflight import _SOURCE_SCOPES, _TARGET_SCOPES   # 单一来源，避免�
 | `lark-cli config init` 直接裸调 | 必须带 `--force-init` | 在 Agent 上下文（`OPENCLAW_HOME`/`HERMES_HOME`）里默认拒绝执行 |
 | 图片路由 `/api/qrcode` | 直接返回 base64 data URL | `<img>` 带不了 `X-Console-Token` 头，图片路由会绕开鉴权；顺带免掉临时文件生命周期管理 |
 | — | 新增第六个交互：未纳管 profile 自动发现 | 命令行建过的账号否则在界面里完全看不见 |
+
+#### P2 落地时定下的几条
+
+- **单一真相源没变**：`mapping.json` 仍是唯一事实，`nodes.json` 只是视图 + 用户勾选，
+  随时可删了重算（`POST /api/tree/refresh`）。两套账打架的问题从结构上不存在。
+- **勾选语义放后端做**：`POST /api/tree/select` 带 `subtree` 标志，父节点的子孙由服务端展开，
+  前端不自己算——少一份可能对不上的清单。
+- **半选态基于全量树**：先在全量节点上算 `agg/check`，再套筛选。否则「筛掉几个兄弟，
+  父节点就显示成全选」这种坑必踩。
+- **勾选回包只带受影响的节点**（含祖先），不重传整棵树：5000 篇的库上每次点击传 2MB 不可接受。
+- **取消勾选不删副本**：只改 `selected`，`mapping.json` 一个字节不动，`tests/test_tree.py` 有断言。
+- **演示数据与真实账本硬隔离**：`--demo` 只写 `state/demo/`，且写入前检查目标
+  `mapping.json` 的 `source_space_id`，是真实库就拒绝覆盖。
 
 **P0 必须最先做**，不是可选项：它修的是一个今天就能触发的误删——换 `--source-root` 重跑、且上一轮迁的节点 ≤5 个或 ≤20% 时，护栏拦不住，目标端副本会被移进回收站、mapping 被清空。而且不修它，P2 的勾选功能上线第一天就会踩到同样的坑。
 
