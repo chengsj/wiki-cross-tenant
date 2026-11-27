@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="console-token" content="{{CONSOLE_TOKEN_BOOTSTRAP}}">
+<title>跨租户迁移控制台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <h1>跨租户迁移控制台</h1>
+  </div>
+  <div class="env" id="env"></div>
+</header>
+
+<main>
+
+  <!-- 令牌缺失时只显示这一块 -->
+  <section class="panel blocked" id="blocked" hidden>
+    <h2>缺少启动令牌</h2>
+    <p>这个页面必须通过启动时打印的那条链接打开，形如：</p>
+    <pre>http://127.0.0.1:8765/?t=xxxxxxxx</pre>
+    <p class="muted">
+      令牌用于阻止本机其他程序向控制台接口发请求。请在终端里重新运行
+      <code>python sync-console.py</code>，用输出里的地址打开。
+    </p>
+  </section>
+
+  <div id="content" hidden>
+
+    <!-- 未纳管的 profile -->
+    <section class="banner" id="orphans" hidden></section>
+
+    <!-- 账号区 -->
+    <section class="section-head">
+      <h2>账号</h2>
+      <p class="muted">
+        源租户负责「读」，目标租户负责「写」。两端的 App 不是同一个应用，
+        Secret 只写入 <code>lark-cli</code>，控制台不保存、不回显。
+      </p>
+    </section>
+
+    <div class="cards" id="cards"></div>
+
+    <!-- 添加账号 -->
+    <section class="panel" id="add-panel">
+      <div class="panel-head">
+        <h3>添加账号</h3>
+        <p class="muted">
+          对应命令行 <code>lark-cli config init</code>。App ID / Secret 在飞书开放平台
+          →「凭证与基础信息」里取。
+        </p>
+      </div>
+
+      <div class="form-grid">
+        <label>
+          <span>App ID <em>*</em></span>
+          <input id="f-app-id" placeholder="cli_a1b2c3d4e5f6g7h8" autocomplete="off" spellcheck="false">
+        </label>
+        <label>
+          <span>App Secret <em>*</em></span>
+          <input id="f-secret" type="password" placeholder="只在提交瞬间经过内存" autocomplete="new-password">
+        </label>
+        <label>
+          <span>显示名</span>
+          <input id="f-name" placeholder="例如 seewo / xupt" autocomplete="off">
+        </label>
+        <label>
+          <span>角色</span>
+          <select id="f-role">
+            <option value="">稍后指定</option>
+            <option value="source">源租户（迁出）</option>
+            <option value="target">目标租户（迁入）</option>
+          </select>
+        </label>
+        <label>
+          <span>Space ID</span>
+          <input id="f-space" placeholder="知识库 settings 页可见，可后填" autocomplete="off">
+        </label>
+        <label>
+          <span>域名</span>
+          <input id="f-domain" placeholder="xxx.feishu.cn" autocomplete="off">
+        </label>
+      </div>
+
+      <div class="form-actions">
+        <button class="btn primary" data-action="create-account">写入并继续</button>
+        <span class="hint" id="add-hint"></span>
+      </div>
+
+      <details class="tips">
+        <summary>Secret 保存后还能查看吗？</summary>
+        <p>
+          不能。飞书 CLI 把 Secret 存进系统安全存储，配置文件里只有引用。控制台因此
+          <strong>只写不读</strong>：要更换就重新填一次，留空则保持原值不动。
+        </p>
+      </details>
+    </section>
+
+    <footer class="foot">
+      <span id="acc-path"></span>
+      <span class="sep">·</span>
+      <span>只监听 127.0.0.1</span>
+      <span class="sep">·</span>
+      <span id="ver"></span>
+    </footer>
+
+  </div>
+</main>
+
+<!-- 通用弹层 -->
+<div class="modal-mask" id="modal-mask" hidden>
+  <div class="modal" id="modal" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <h3 id="modal-title"></h3>
+      <button class="icon-btn" data-action="close-modal" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-foot" id="modal-foot"></div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toasts"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

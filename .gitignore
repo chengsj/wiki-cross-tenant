@@ -14,3 +14,10 @@ API清单.txt
 .idea/
 .vscode/
 
+
+# 控制台运行时产物（含租户信息与令牌，不许入库）
+console/accounts.json
+console/accounts.json.broken
+console/logs/
+console/tmp/
+.shots/
