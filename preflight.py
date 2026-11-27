@@ -149,29 +149,94 @@ def _app_id_apply_url(app_id, scopes):
     return f"https://open.feishu.cn/app/{app_id}/auth?q={','.join(scopes)}&op_from=openapi"
 
 
+def scoped_requirements(is_target):
+    """返回该端需要检查的条目：[(capability, [scope 候选], fatal, side), ...]。
+
+    控制台的权限自检表格复用这里，避免「界面一份清单、preflight 一份清单」漂移。
+    side ∈ {None, "source", "target"}，表示该能力只对某一端有意义。
+    """
+    out = []
+    for req in SCOPE_REQUIREMENTS:
+        capability, candidates = req[0], req[1]
+        third = req[2] if len(req) >= 3 else True
+        if isinstance(third, str):
+            side, fatal = third, True
+        else:
+            side, fatal = None, bool(third)
+        if side == "source" and is_target:
+            continue
+        if side == "target" and not is_target:
+            continue
+        # 目标端不需要「添加协作者」这类源端动作
+        if is_target and "协作者" in capability:
+            continue
+        out.append((capability, list(candidates), fatal, side))
+    return out
+
+
+def granted_scopes(profile):
+    """返回 (已授权 scope 集合, userOpenId, err)。"""
+    status = auth_status(profile)
+    if not status:
+        return set(), "", "无法读取 auth status"
+    return set((status.get("scope") or "").split()), status.get("userOpenId") or "", ""
+
+
 # ---------------------------------------------------------------------------
 # auth status：拿 scope / userOpenId
 # ---------------------------------------------------------------------------
+# ★ 两个坑（2026-11-27 实测）：
+#   1. Windows 上 lark-cli 是 lark-cli.CMD。subprocess.run(["lark-cli", ...]) 不做
+#      PATHEXT 解析，会 FileNotFoundError —— 必须传 shutil.which() 得到的完整路径。
+#   2. lark-cli >= 1.0.100 把用户信息挪到了 identities.user 下（scope / openId /
+#      tokenStatus / userName），顶层不再有 scope 和 userOpenId。只读顶层会拿到空集，
+#      于是「所有 scope 都缺失」。这里做归一化，两版结构都认。
+
+def _cli():
+    p = shutil.which("lark-cli")
+    if not p:
+        raise FileNotFoundError("lark-cli not on PATH")
+    return p
+
 
 def auth_status(profile):
-    """返回 dict 或 None。"""
+    """返回归一化后的 dict：
+
+        {appId, brand, scope, userOpenId, tokenStatus, userName}
+
+    读取失败返回 None。调用方只需要认这一份字段，不必关心 CLI 的版本差异。
+    """
     try:
         out = subprocess.run(
-            ["lark-cli", "auth", "status", "--profile", profile],
-            capture_output=True, text=True, timeout=15,
+            [_cli(), "auth", "status", "--profile", profile],
+            capture_output=True, text=True, timeout=20,
         ).stdout
-        return json.loads(out)
+        raw = json.loads(out)
     except Exception:
         return None
+    if not isinstance(raw, dict):
+        return None
+    identities = raw.get("identities")
+    user = identities.get("user") if isinstance(identities, dict) else None
+    user = user if isinstance(user, dict) else {}
+    return {
+        "appId": raw.get("appId") or "",
+        "brand": raw.get("brand") or "",
+        "scope": raw.get("scope") or user.get("scope") or "",
+        "userOpenId": raw.get("userOpenId") or user.get("openId") or "",
+        "tokenStatus": raw.get("tokenStatus") or user.get("tokenStatus") or "",
+        "userName": raw.get("userName") or user.get("userName") or "",
+    }
 
 
 def profile_list():
     try:
         out = subprocess.run(
-            ["lark-cli", "profile", "list"],
-            capture_output=True, text=True, timeout=15,
+            [_cli(), "profile", "list"],
+            capture_output=True, text=True, timeout=20,
         ).stdout
-        return json.loads(out)
+        data = json.loads(out)
+        return data if isinstance(data, list) else []
     except Exception:
         return []
 
