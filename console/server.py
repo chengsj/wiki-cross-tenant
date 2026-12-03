@@ -367,6 +367,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._run_stop()
             return
 
+        if path == "/api/runs" and method in ("GET", "HEAD"):
+            self._runs_list(query)
+            return
+        if path.startswith("/api/runs/") and method in ("GET", "HEAD"):
+            self._runs_log(path[len("/api/runs/"):], query)
+            return
+
         self._err(404, f"未知接口 {method} {path}")
 
     # ---- 账号：新建 ----
@@ -646,6 +653,32 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         job = runner.current()
         self._json(200, {"ok": True, "message": msg,
                          "job": job.snapshot() if job else None})
+
+    # ---- 运行历史 ----
+
+    def _runs_list(self, query):
+        limit = (query.get("limit") or ["50"])[0]
+        try:
+            limit_n = max(1, min(500, int(limit)))
+        except ValueError:
+            limit_n = 50
+        data = runner.history(limit=limit_n)
+        data.pop("dir", None)          # 目录路径不必给前端，避免把本机路径带进页面
+        self._json(200, {"ok": True, **data})
+
+    def _runs_log(self, run_id, query):
+        run_id = unquote(run_id)
+        tail = (query.get("tail") or ["3000"])[0]
+        try:
+            tail_n = max(10, min(20000, int(tail)))
+        except ValueError:
+            tail_n = 3000
+        data, err = runner.read_log(run_id, tail=tail_n)
+        if err:
+            audit(f"GET /api/runs/{run_id} 404 {err}")
+            self._err(404, err)
+            return
+        self._json(200, {"ok": True, **data})
 
     # ---- member-id 探测 ----
 

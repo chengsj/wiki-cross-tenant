@@ -18,6 +18,7 @@
     <button class="tab" data-action="switch-view" data-view="accounts">账号</button>
     <button class="tab" data-action="switch-view" data-view="tree">目录</button>
     <button class="tab" data-action="switch-view" data-view="run">运行</button>
+    <button class="tab" data-action="switch-view" data-view="runs">历史</button>
   </nav>
   <div class="env" id="env"></div>
 </header>
@@ -216,6 +217,44 @@
       <p class="muted tree-legend">
         <strong>中止是「断开」不是「回滚」</strong>：已复制完成的节点都已记账，下次运行会续跑；
         但正在复制的那一篇可能在目标端留下未记账的副本。要停就在节点之间停，别在长文档上停。
+      </p>
+    </section>
+
+    <!-- ================= 页面 4 · 历史 ================= -->
+    <section id="view-runs" hidden>
+
+      <section class="section-head">
+        <h2>运行历史</h2>
+        <p class="muted">
+          每次运行都会在 <code>console/logs/runs/</code> 留一份完整日志（<code>.log</code>）
+          与摘要（<code>.json</code>），服务重启、页面关掉都不影响。
+          这里按时间倒序列出最近 50 次。
+        </p>
+      </section>
+
+      <section class="panel runs-panel">
+        <div class="runs-toolbar">
+          <span class="muted" id="runs-count"></span>
+          <span class="grow"></span>
+          <button class="btn sm" data-action="runs-refresh">刷新</button>
+        </div>
+        <div class="runs-head">
+          <span>开始时间</span>
+          <span>范围</span>
+          <span>结果</span>
+          <span>复制 / 更新 / 失败</span>
+          <span>耗时</span>
+          <span class="c-act">操作</span>
+        </div>
+        <div class="runs-body" id="runs-body"></div>
+        <div class="runs-empty" id="runs-empty" hidden>
+          还没有运行记录。到「运行」页点一次「开始同步」。
+        </div>
+      </section>
+
+      <p class="muted tree-legend">
+        历史只读：日志与摘要都是运行时写下的，这里的「复制 / 更新 / 失败」取自那次运行的
+        结束统计行。节点当前状态以「目录」页为准 —— 两者对不上时，通常说明源端在那之后又改过。
       </p>
     </section>
 

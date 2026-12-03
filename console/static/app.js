@@ -98,10 +98,11 @@
 
   // ---------- 弹层 ----------
 
-  function openModal(title, bodyHTML, footHTML) {
+  function openModal(title, bodyHTML, footHTML, wide) {
     $('#modal-title').textContent = title;
     $('#modal-body').innerHTML = bodyHTML;
     $('#modal-foot').innerHTML = footHTML || '';
+    $('#modal').className = 'modal' + (wide ? ' wide' : '');
     $('#modal-mask').hidden = false;
   }
 
@@ -109,6 +110,7 @@
     $('#modal-mask').hidden = true;
     $('#modal-body').innerHTML = '';
     $('#modal-foot').innerHTML = '';
+    $('#modal').className = 'modal';
     stopPoll();
   }
 
@@ -119,10 +121,11 @@
   // ---------- 视图切换 ----------
 
   function switchView(v) {
-    view = (v === 'tree' || v === 'run') ? v : 'accounts';
+    view = (v === 'tree' || v === 'run' || v === 'runs') ? v : 'accounts';
     $('#view-accounts').hidden = view !== 'accounts';
     $('#view-tree').hidden = view !== 'tree';
     $('#view-run').hidden = view !== 'run';
+    $('#view-runs').hidden = view !== 'runs';
     $$('#tabs .tab').forEach(function (t) {
       t.classList.toggle('active', t.dataset.view === view);
     });
@@ -131,6 +134,7 @@
     try { history.replaceState(null, '', location.pathname + location.search + '#' + view); } catch (e) {}
     if (view === 'tree') loadTree(true);
     if (view === 'run') enterRun();
+    if (view === 'runs') loadRuns();
   }
 
   // ---------- 页面 1 渲染 ----------
@@ -1104,6 +1108,127 @@
     }).catch(function (e) { toast('中止失败：' + e.message, 'err'); });
   }
 
+  // ---------- 页面 4 · 运行历史 ----------
+
+  var runs = { data: null, loading: false, err: '' };
+
+  var RUN_STATUS = {
+    running: '进行中', succeeded: '已完成', failed: '失败', stopped: '已中止'
+  };
+
+  function fmtStamp(s) {
+    // "2026-12-03T15:14:09" → "12-03 15:14"（年份对排查没帮助，月份日期才要）
+    if (!s || s.length < 16) return s || '—';
+    return s.slice(5, 10) + ' ' + s.slice(11, 16);
+  }
+
+  function fmtDur(sec) {
+    sec = Math.max(0, parseInt(sec, 10) || 0);
+    if (sec < 60) return sec + ' 秒';
+    var m = Math.floor(sec / 60), s2 = sec % 60;
+    if (m < 60) return m + ' 分 ' + s2 + ' 秒';
+    return Math.floor(m / 60) + ' 时 ' + (m % 60) + ' 分';
+  }
+
+  function loadRuns() {
+    runs.loading = true;
+    runs.err = '';
+    renderRuns();
+    api('/api/runs?limit=50').then(function (p) {
+      runs.data = p;
+      runs.loading = false;
+      renderRuns();
+    }).catch(function (e) {
+      runs.loading = false;
+      runs.data = null;
+      runs.err = e.message || '读取失败';
+      renderRuns();
+    });
+  }
+
+  function runRow(r) {
+    var c = r.counts || {};
+    var st = r.status || '';
+    var cls = st === 'succeeded' ? 'ok'
+      : st === 'failed' ? 'err'
+        : st === 'running' ? 'live' : 'warn';
+    var scope = r.scope === 'all'
+      ? '整库'
+      : (r.scope === 'selected'
+        ? (r.roots_count ? '勾选 · ' + r.roots_count + ' 起点' : '勾选 · 0 起点')
+        : '未记录');           // 早期版本的记录没有 scope 字段
+    if (r.demo) scope += ' · 演示';
+    var h = '<div class="runs-row" data-id="' + esc(r.id) + '">';
+    h += '<span class="c-time">' + esc(fmtStamp(r.started_at)) + '</span>';
+    h += '<span class="c-scope">' + esc(scope) + '</span>';
+    h += '<span class="c-status"><span class="run-tag ' + cls + '">'
+      + esc(RUN_STATUS[st] || st || '?') + '</span>'
+      + (r.exit_code !== null && r.exit_code !== undefined && st !== 'running'
+        ? ' <span class="muted">rc=' + r.exit_code + '</span>' : '') + '</span>';
+    h += '<span class="c-stat">' + (c.ok || 0)
+      + ' <i class="muted">/</i> ' + (c.changed || 0)
+      + ' <i class="muted">/</i> ' + (c.failed || 0) + '</span>';
+    h += '<span class="c-dur">' + esc(fmtDur(r.elapsed_sec)) + '</span>';
+    h += '<span class="c-act">'
+      + (r.has_log
+        ? '<button class="lnk" data-action="runs-log" data-id="' + esc(r.id) + '">看日志</button>'
+        : '<span class="muted">无日志</span>')
+      + '</span>';
+    h += '</div>';
+    return h;
+  }
+
+  function renderRuns() {
+    var body = $('#runs-body');
+    if (!body) return;
+    if (runs.loading && !runs.data) {
+      body.innerHTML = '<div class="runs-empty">读取中…</div>';
+      $('#runs-empty').hidden = true;
+      return;
+    }
+    if (!runs.data) {
+      body.innerHTML = '';
+      $('#runs-empty').hidden = false;
+      $('#runs-empty').textContent = '读取运行历史失败：' + (runs.err || '未知错误');
+      return;
+    }
+    var list = runs.data.runs || [];
+    $('#runs-empty').hidden = list.length > 0;
+    $('#runs-empty').textContent = '还没有运行记录。到「运行」页点一次「开始同步」。';
+    var cnt = $('#runs-count');
+    if (cnt) {
+      cnt.textContent = '共 ' + (runs.data.total || list.length) + ' 次'
+        + ((runs.data.total || 0) > list.length ? '（显示最近 ' + list.length + ' 次）' : '');
+    }
+    body.innerHTML = list.map(runRow).join('');
+  }
+
+  function showRunLog(id) {
+    api('/api/runs/' + encodeURIComponent(id) + '?tail=2000').then(function (p) {
+      var lines = p.lines || [];
+      if (!lines.length) {
+        openModal('运行日志', '<p class="muted">这次运行没有留下日志内容。</p>',
+          '<button class="btn ghost" data-action="close-modal">关闭</button>');
+        return;
+      }
+      var h = '<div class="log-view">';
+      h += lines.map(function (l) {
+        var lv = l.level === 'info' ? '' : ' lv-' + l.level;
+        return '<div class="run-line' + lv + '"><span class="ts">' + esc(l.ts)
+          + '</span><span class="tx">' + esc(l.text) + '</span></div>';
+      }).join('');
+      h += '</div>';
+      if (p.truncated) {
+        h = '<p class="hint">日志共 ' + p.total + ' 行，这里显示最后 ' + lines.length
+          + ' 行（完整内容见 <span class="mono">' + esc(id) + '.log</span>）。</p>' + h;
+      }
+      openModal('运行日志 · ' + id, h,
+        '<button class="btn ghost" data-action="close-modal">关闭</button>', true);
+    }).catch(function (e) {
+      toast('读日志失败：' + e.message, 'err');
+    });
+  }
+
   // ---------- 事件 ----------
 
   function patchField(profile, field, value) {
@@ -1209,6 +1334,10 @@
     if (action === 'run-ready') { busy(btn, true); loadReady().then(function () { busy(btn, false); }); return; }
     if (action === 'run-clear') { clearLog(false); return; }
 
+    // ---- 历史页 ----
+    if (action === 'runs-refresh') { loadRuns(); return; }
+    if (action === 'runs-log') { showRunLog(btn.dataset.id); return; }
+
     if (action === 'tree-demo-hint') {
       var box = $('#tree-demo-hint');
       if (box) box.hidden = !box.hidden;
@@ -1256,13 +1385,13 @@
 
   // 恢复上次所在的页面；没有账号时直接进目录页（新用户更想看「有哪些文档」）
   var saved = (location.hash || '').replace('#', '');
-  if (saved !== 'tree' && saved !== 'accounts' && saved !== 'run') {
+  if (saved !== 'tree' && saved !== 'accounts' && saved !== 'run' && saved !== 'runs') {
     saved = '';
     try { saved = sessionStorage.getItem('wiki-console-view') || ''; } catch (e) {}
   }
 
   load().then(function (st) {
-    var initial = (saved === 'tree' || saved === 'accounts' || saved === 'run')
+    var initial = (saved === 'tree' || saved === 'accounts' || saved === 'run' || saved === 'runs')
       ? saved
       : ((st.accounts || []).length ? 'accounts' : 'tree');
     switchView(initial);

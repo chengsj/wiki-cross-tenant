@@ -202,6 +202,8 @@ class Job:
                     "argv": self.argv,
                     "title": self.title,
                     "started_at": datetime.fromtimestamp(self.started_at).isoformat(timespec="seconds"),
+                    # 秒级 ISO 在同一秒内启动两次时无法定序（列表排序会跳），留一份毫秒
+                    "started_ms": int(self.started_at * 1000),
                     "ended_at": (datetime.fromtimestamp(self.ended_at).isoformat(timespec="seconds")
                                  if self.ended_at else ""),
                     "elapsed_sec": int((self.ended_at or time.time()) - self.started_at),
@@ -719,3 +721,121 @@ def state(since=0, demo=False):
     if since and lines and first > int(since) + 1:
         payload["trimmed"] = first - int(since) - 1
     return payload
+
+
+# ---------------------------------------------------------------------------
+# 运行历史（磁盘上的归档）
+# ---------------------------------------------------------------------------
+
+RUN_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
+
+
+def _brief(d):
+    """把摘要压成列表一行需要的样子。"""
+    return {
+        "id": d.get("run_id") or "",
+        "status": d.get("status") or "",
+        "scope": d.get("scope") or "",
+        "demo": bool(d.get("demo")),
+        "title": d.get("title") or "",
+        "started_at": d.get("started_at") or "",
+        "started_ms": int(d.get("started_ms") or 0),
+        "ended_at": d.get("ended_at") or "",
+        "elapsed_sec": int(d.get("elapsed_sec") or 0),
+        "exit_code": d.get("exit_code"),
+        "counts": d.get("counts") or {},
+        "roots_count": len(d.get("roots") or []),
+        "error": d.get("error") or "",
+        "has_log": os.path.exists(os.path.join(RUN_DIR, (d.get("run_id") or "") + ".log")),
+    }
+
+
+def _read_summary(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _order_key(x):
+    """按开始时间倒序。
+
+    新摘要带 started_ms（毫秒）；早期版本只写了秒级 ISO，回落到解析它 ——
+    否则老记录全被当成 0，混在一起按 id 乱排。
+    """
+    ms = int(x.get("started_ms") or 0)
+    if not ms:
+        try:
+            ms = int(datetime.fromisoformat(x.get("started_at") or "").timestamp() * 1000)
+        except (ValueError, TypeError):
+            ms = 0
+    return (ms, x.get("id") or "")
+
+
+def history(limit=50):
+    """落盘的运行记录，新的在前。
+
+    正在跑的任务还没有摘要文件，用内存里的快照补在最前面 ——
+    否则点开「历史」会看不到自己刚发起的那一次。
+    """
+    items = []
+    try:
+        names = sorted(os.listdir(RUN_DIR))
+    except OSError:
+        names = []
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        d = _read_summary(os.path.join(RUN_DIR, n))
+        if d:
+            items.append(_brief(d))
+
+    job = _CURRENT
+    if job and job.alive():
+        items.append({
+            "id": job.id, "status": job.status, "scope": job.scope,
+            "demo": job.demo, "title": job.title,
+            "started_at": _now_str(), "started_ms": int(job.started_at * 1000),
+            "ended_at": "", "elapsed_sec":
+                int(time.time() - job.started_at),
+            "exit_code": None, "counts": dict(job.counts),
+            "roots_count": len(job.roots), "error": "", "has_log": True,
+            "running": True,
+        })
+
+    items.sort(key=_order_key, reverse=True)
+    total = len(items)
+    return {"runs": items[:max(1, int(limit or 50))], "total": total, "dir": RUN_DIR}
+
+
+def read_log(run_id, tail=3000):
+    """读一次运行的完整日志（默认只回最后 3000 行）。
+
+    run_id 必须严格匹配格式：它会被拼进文件路径，放任 `../` 就是任意文件读取。
+    """
+    run_id = str(run_id or "")
+    if not RUN_ID_RE.match(run_id):
+        return None, "run_id 格式不对"
+    path = os.path.join(RUN_DIR, run_id + ".log")
+    if not os.path.exists(path):
+        return None, "这次运行没有日志文件"
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read().splitlines()
+    except OSError as e:
+        return None, f"读日志失败：{e}"
+
+    total = len(raw)
+    tail = max(1, min(int(tail or 3000), 20000))
+    kept = raw[-tail:]
+    out = []
+    for line in kept:
+        ts, text = "", line
+        if len(line) > 9 and line[2] == ":" and line[5] == ":":
+            ts, text = line[:8], line[9:]
+        out.append({"ts": ts, "text": text, "level": _level(text)})
+
+    summary = _read_summary(os.path.join(RUN_DIR, run_id + ".json")) or {"run_id": run_id}
+    return {"run": _brief(summary), "lines": out, "total": total,
+            "truncated": total > len(out)}, ""

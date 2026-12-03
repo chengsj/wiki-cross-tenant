@@ -469,6 +469,44 @@ def test_real_run_fail():
     return done.error
 
 
+@check("运行历史：列出摘要、新的在前，并带上是哪次范围")
+def test_history_list():
+    reset()
+    job, err = runner.start(_argv=[sys.executable, stub("ok_h.py", STUB_OK)])
+    assert job and not err, err
+    done = wait_done()
+    data = runner.history(limit=20)
+    ids = [r["id"] for r in data["runs"]]
+    assert done.id in ids, (done.id, ids[:5])
+    assert ids[0] == done.id, ("最新的不在最前", ids[:3])
+    row = data["runs"][0]
+    assert row["status"] == "succeeded" and row["counts"]["ok"] == 3, row
+    assert row["has_log"] is True and row["roots_count"] == 0, row
+    assert data["total"] >= 1, data
+    return f"共 {data['total']} 条，最新 {done.id}"
+
+
+@check("运行日志：解析时间戳，run_id 不合法一律拒绝（防路径穿越）")
+def test_history_log():
+    reset()
+    job, err = runner.start(_argv=[sys.executable, stub("ok_l.py", STUB_OK)])
+    assert job and not err, err
+    done = wait_done()
+    data, err2 = runner.read_log(done.id, tail=50)
+    assert not err2, err2
+    assert data["total"] >= 3, data["total"]
+    for line in data["lines"]:
+        assert len(line["ts"]) == 8 and line["ts"][2] == ":", line
+        assert line["level"] in ("info", "warn", "err"), line
+    assert any("done. copied=3" in l["text"] for l in data["lines"]), data["lines"][-2:]
+
+    bad, e = runner.read_log("../../etc/passwd")
+    assert bad is None and "格式" in e, (bad, e)
+    missing, e2 = runner.read_log("20260101-000000-abcd")
+    assert missing is None and "没有日志" in e2, e2
+    return "解析 %d 行；非法 id 与不存在的日志都拦住" % len(data["lines"])
+
+
 @check("同一时刻只能跑一个：第二次启动直接拒绝")
 def test_single_flight():
     reset()
@@ -660,6 +698,19 @@ def test_http_tree_untouched():
     code, r = http("GET", "/api/run", token=tok)
     assert code == 200 and r["ok"], r
     return "tree 与 run 各自正常"
+
+
+@check("接口层：/api/runs 要令牌；坏 run_id 给 404 而不是 500")
+def test_http_runs():
+    tok = _SRV.get("token")
+    code, _ = http("GET", "/api/runs")                  # 无令牌
+    assert code == 401, code
+    code, p = http("GET", "/api/runs?limit=5", token=tok)
+    assert code == 200 and p["ok"] and isinstance(p["runs"], list), p
+    assert "dir" not in p, "本机路径不该回给前端"
+    code, e = http("GET", "/api/runs/..%2F..%2Fetc%2Fpasswd", token=tok)
+    assert code == 404, (code, e)
+    return f"列表 {len(p['runs'])} 条；穿越路径 404"
 
 
 # ---------------------------------------------------------------------------
