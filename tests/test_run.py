@@ -5,8 +5,8 @@
 
 重点固定四类容易回归的行为：
 
-  1. **参数口径**：`run` 的 argv 只能来自账号配置，不许掺进勾选集参数
-     （这一版刻意没接 `--source-roots`，接的时候必须是有意识的选择，不能悄悄混进来）
+  1. **参数口径**：`run` 的 argv 来自账号配置 + 勾选集；scope=all 时才不带起点，
+     起点走 `@state/run-roots.txt`（长清单不进命令行），且空勾选**不自动退化成整库**
   2. **单飞**：同一时刻只允许一个任务，第二次启动必须是 409 而不是排队
   3. **进程边界**：输出逐行回传、退出码→状态、日志双写（内存 + 文件 + 摘要）
   4. **演示模式不碰真实世界**：不拉起子进程、不要求账号、不写目标端
@@ -25,6 +25,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "console"))
 
 import accounts     # noqa: E402
+import demo         # noqa: E402
 import runner       # noqa: E402
 import server       # noqa: E402
 import store        # noqa: E402
@@ -51,6 +52,8 @@ def setup_isolation():
     accounts.ACC_PATH = os.path.join(d, "accounts.json")
     runner.RUN_DIR = os.path.join(d, "runs")
     os.makedirs(runner.RUN_DIR, exist_ok=True)
+    runner.ROOTS_FILE = os.path.join(_TMP, "state", "run-roots.txt")
+    runner.EXCL_FILE = os.path.join(_TMP, "state", "run-excludes.txt")
     server.LOG_DIR = os.path.join(d, "logs")
     runner._CURRENT = None
 
@@ -182,20 +185,145 @@ def test_ready_demo_no_accounts():
 # 2. 参数口径
 # ---------------------------------------------------------------------------
 
-@check("★ argv 不含任何勾选集参数（这一版刻意没接）")
-def test_argv_has_no_selection_flags():
+def use_demo_state():
+    """把 store 指到演示数据上（有快照、有勾选），返回目录。"""
+    out = os.path.join(_TMP, "demo-state")
+    if os.path.isdir(out):
+        shutil.rmtree(out, ignore_errors=True)
+    demo.write(out)
+    store.set_state_dir(out)
+    return out
+
+
+def drop_facts():
+    """指向一个没有快照的空目录（模拟首次运行）。"""
+    out = os.path.join(_TMP, "empty-state")
+    os.makedirs(out, exist_ok=True)
+    store.set_state_dir(out)
+    return out
+
+
+def fake_real_start():
+    """把 _real_start 换成「只记 argv，不真起进程」。"""
+    box = {}
+
+    def _fake(job):
+        box["argv"] = list(job.argv)
+        box["scope"] = job.scope
+        box["roots"] = list(job.roots)
+        job.finish("succeeded", 0)
+        return job
+
+    return box, patch(runner, "_real_start", _fake)
+
+
+@check("★ 按勾选：argv 传 @state/run-roots.txt，文件里是最上层起点")
+def test_argv_scope_selected():
     reset()
-    save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1", "ou_x"))
-    with patch(runner.lark, "profile_list", fake_login({"src": "valid", "tgt": "valid"})):
-        r = runner.readiness()
-    argv = runner.build_argv(r)
-    joined = " ".join(argv)
-    for flag in ("--source-root", "--source-roots", "--ancestors", "--use-cached-tree"):
-        assert flag not in argv, f"argv 里混进了 {flag}：{joined}"
-    assert argv[1] == runner.SCRIPT, argv
-    assert argv.count("run") == 1, argv
-    assert argv[argv.index("--source-space") + 1] == "S1"
-    return "argv 只有账号与 space 参数，整库同步"
+    use_demo_state()
+    try:
+        save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1", "ou_x"))
+        box, pat = fake_real_start()
+        with pat, patch(runner.lark, "profile_list",
+                        fake_login({"src": "valid", "tgt": "valid"})):
+            job, err = runner.start(scope="selected")
+        assert job and not err, err
+        assert box["scope"] == "selected", box
+        assert "--source-roots" in box["argv"], box["argv"]
+        assert box["argv"][box["argv"].index("--source-roots") + 1] == \
+            "@" + runner.ROOTS_REL, box["argv"]
+
+        with open(runner.ROOTS_FILE, encoding="utf-8") as f:
+            lines = [x.strip() for x in f if x.strip() and not x.startswith("#")]
+        assert lines, "起点清单是空的"
+        assert lines == box["roots"], (lines[:5], box["roots"][:5])
+        assert "--ancestors" not in box["argv"], "不该由界面指定祖先策略，用脚本默认"
+        return f"{len(box['roots'])} 个起点写进 {runner.ROOTS_REL}"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
+@check("★ 跳过 = 排除清单，随 argv 传给脚本（否则勾了目录照样复制过去）")
+def test_argv_passes_excludes():
+    reset()
+    use_demo_state()
+    try:
+        data = store.load_nodes()
+        skipped = [t for t, n in data["nodes"].items() if n["status"] == "skipped"]
+        assert skipped, "演示数据里应当有跳过节点，否则这条测不到"
+        save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1"))
+        box, pat = fake_real_start()
+        with pat, patch(runner.lark, "profile_list",
+                        fake_login({"src": "valid", "tgt": "valid"})):
+            job, err = runner.start(scope="all")     # 整库也要遵守跳过
+        assert job and not err, err
+        assert "--exclude-nodes" in box["argv"], box["argv"]
+        assert box["argv"][box["argv"].index("--exclude-nodes") + 1] == \
+            "@" + runner.EXCL_REL, box["argv"]
+        with open(runner.EXCL_FILE, encoding="utf-8") as f:
+            lines = [x.strip() for x in f if x.strip() and not x.startswith("#")]
+        assert set(lines) == set(skipped), (lines, skipped)
+        return f"{len(lines)} 个跳过节点进排除清单（整库模式也生效）"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
+@check("整库：argv 不带任何起点参数")
+def test_argv_scope_all():
+    reset()
+    use_demo_state()
+    try:
+        save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1"))
+        box, pat = fake_real_start()
+        with pat, patch(runner.lark, "profile_list",
+                        fake_login({"src": "valid", "tgt": "valid"})):
+            job, err = runner.start(scope="all")
+        assert job and not err, err
+        assert box["scope"] == "all", box
+        for flag in ("--source-root", "--source-roots", "--ancestors", "--use-cached-tree"):
+            assert flag not in box["argv"], f"整库模式下混进了 {flag}"
+        assert box["roots"] == [], box["roots"]
+        return "argv 只有账号与 space 参数"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
+@check("★ 有快照但一个都没勾：拒绝启动，不偷偷整库")
+def test_start_refuses_empty_selection():
+    reset()
+    use_demo_state()
+    try:
+        data = store.load_nodes()
+        store.set_selected(list(data["nodes"]), selected=False)
+        save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1"))
+        box, pat = fake_real_start()
+        with pat, patch(runner.lark, "profile_list",
+                        fake_login({"src": "valid", "tgt": "valid"})):
+            job, err = runner.start(scope="selected")
+        assert job is None, "空勾选竟然启动了"
+        assert "勾选" in err and "整库" in err, err
+        assert not box, "拒绝之前就拼了 argv"
+        return err[:50]
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
+@check("首次运行（没有快照）：自动整库，并说明是首扫")
+def test_start_first_run_falls_back_to_all():
+    reset()
+    drop_facts()
+    try:
+        save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1"))
+        box, pat = fake_real_start()
+        with pat, patch(runner.lark, "profile_list",
+                        fake_login({"src": "valid", "tgt": "valid"})):
+            job, err = runner.start(scope="selected")
+        assert job and not err, err
+        assert box["scope"] == "all", box
+        assert "--source-roots" not in box["argv"], box["argv"]
+        return "没有快照时按整库首扫（这是唯一允许的退化）"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
 
 
 # ---------------------------------------------------------------------------

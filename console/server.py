@@ -615,6 +615,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             "warnings": list(ready.get("warnings") or []),
             "source": ready.get("source"),
             "target": ready.get("target"),
+            "scope": ready.get("scope") or {},
             "cmd": ready.get("cmd") or "",
             "demo": self._demo,
             "running": running,
@@ -622,13 +623,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
     def _run_start(self):
         body = self._read_json()
-        audit(f"POST /api/run/start demo={self._demo} keys={_body_keys(body)}")
-        job, err = runner.start(demo=self._demo)
+        scope = str(body.get("scope") or "selected").strip().lower()
+        if scope not in ("selected", "all"):
+            self._err(400, f"scope 只能是 selected 或 all（收到 {scope!r}）")
+            return
+        audit(f"POST /api/run/start demo={self._demo} scope={scope} keys={_body_keys(body)}")
+        job, err = runner.start(demo=self._demo, scope=scope)
         if err:
             self._err(409 if "在跑" in err else 400, err)
             return
         snap = job.snapshot()
-        audit(f"run started id={snap['id']} demo={snap['demo']} cmd={snap['cmd'][:300]}")
+        audit(f"run started id={snap['id']} scope={snap['scope']} "
+              f"roots={len(snap['roots'])} demo={snap['demo']} cmd={snap['cmd'][:300]}")
         self._json(200, {"ok": True, "job": snap, "lines": [], "next": 0, "first": 0})
 
     def _run_stop(self):

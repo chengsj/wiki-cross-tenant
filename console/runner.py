@@ -32,6 +32,10 @@ from datetime import datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "share-copy.py")
 RUN_DIR = os.path.join(ROOT, "console", "logs", "runs")
+ROOTS_FILE = os.path.join(ROOT, "state", "run-roots.txt")
+ROOTS_REL = "state/run-roots.txt"      # 给 argv 用：相对 ROOT（Popen 的 cwd）
+EXCL_FILE = os.path.join(ROOT, "state", "run-excludes.txt")
+EXCL_REL = "state/run-excludes.txt"
 
 MAX_LINES = 4000               # 内存里保留的日志行数，超出丢最老的（文件里是全的）
 STOP_GRACE = 10                # 中止时给子进程的收尾时间（秒），超过就强杀
@@ -87,11 +91,13 @@ def _date_span(start, end=None):
 class Job:
     """一次同步的完整生命周期。所有可变字段都在 _lock 里改。"""
 
-    def __init__(self, argv, title="", demo=False):
+    def __init__(self, argv, title="", demo=False, scope=""):
         self.id = time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
         self.argv = list(argv or [])
         self.title = title
         self.demo = bool(demo)
+        self.scope = scope or ""           # selected | all（空 = 测试或演示）
+        self.roots = []                    # 本次真正传给脚本的起点（审计用）
         self.status = "running"            # running | succeeded | failed | stopped
         self.started_at = time.time()
         self.ended_at = 0.0
@@ -191,6 +197,8 @@ class Job:
                     "run_id": self.id,
                     "status": self.status,
                     "demo": self.demo,
+                    "scope": self.scope,
+                    "roots": self.roots,
                     "argv": self.argv,
                     "title": self.title,
                     "started_at": datetime.fromtimestamp(self.started_at).isoformat(timespec="seconds"),
@@ -211,6 +219,8 @@ class Job:
                 "id": self.id,
                 "status": self.status,
                 "demo": self.demo,
+                "scope": self.scope,
+                "roots": list(self.roots),
                 "title": self.title,
                 "cmd": self.command_line(),
                 "started_at": datetime.fromtimestamp(self.started_at).isoformat(timespec="seconds"),
@@ -303,7 +313,7 @@ def _real_start(job):
 
 DEMO_SCRIPT = [
     ("=== 本次为演示运行：不会调用飞书接口，也不会写目标端 ===", 0.0),
-    ("BFS source space=7xxxxxxxxxxxxxxx roots=(top)", 0.25),
+    ("BFS source space=7xxxxxxxxxxxxxxx roots={roots}", 0.25),
     ("got 29 nodes, listed_parents=9", 0.3),
     ("=== 增量模式 ===", 0.2),
     ("分类结果: 新增={new} 消失=1 范围外=0 变更={changed} 移动=0", 0.3),
@@ -329,11 +339,16 @@ def _demo_start(job, pending, changed):
         try:
             job.open_log()
             job.emit(f"$ {job.command_line()}", "sys")
+            job.emit(f"范围: {'整库' if job.scope == 'all' else '按勾选'}"
+                     f"（演示数据，不连网）", "sys")
+            roots_desc = ("(top)" if job.scope == "all"
+                          else f"({len(job.roots)} 个起点)")
             for tpl, delay in DEMO_SCRIPT:
                 if job._stop_flag:
                     break
                 time.sleep(delay * pace)
-                job.emit(tpl.format(new=len(pending), changed=len(changed)))
+                job.emit(tpl.format(new=len(pending), changed=len(changed),
+                                    roots=roots_desc))
 
             idx = 0
             total = len(pending)
@@ -442,6 +457,42 @@ def _demo_accounts():
     )
 
 
+def _scope_info():
+    """本次同步范围：把页面的勾选集翻译成起点集。
+
+    取不到事实文件时返回空范围 + has_facts=False —— 首次运行必须整库扫描，
+    那时还没有 source-tree.json，谈不上勾选。
+    """
+    try:
+        try:
+            from . import store
+        except ImportError:
+            import store
+        info = store.sync_roots()
+        info["has_facts"] = store.has_facts()
+    except Exception:                          # noqa: BLE001
+        info = {"roots": [], "nodes": 0, "docs": 0, "dirs": 0,
+                "estimate_sec": 0, "empty": True, "has_facts": False}
+    return info
+
+
+def _write_roots_file(roots, path=None, rel=None, header=""):
+    """把清单写进 state/run-roots.txt（或排除清单文件），argv 里只传 `@文件`。
+
+    5000 个 token 拼成命令行会超过 Windows 的 32k 上限；而且写文件顺带留下
+    「这次到底圈了哪些节点」的证据，比一串看不清的命令行参数好查。
+    """
+    path = path or ROOTS_FILE
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# " + (header or "本次同步起点") + "（控制台按勾选生成，每轮覆盖）\n")
+        for t in roots:
+            f.write(t + "\n")
+    os.replace(tmp, path)
+    return rel or ROOTS_REL
+
+
 def readiness(demo=False):
     """能不能开跑。返回 {ok, problems, warnings, source, target, cmd, demo}。
 
@@ -454,7 +505,7 @@ def readiness(demo=False):
     会卡在「还没有任何账号」上，什么也验证不了。
     """
     out = {"ok": False, "problems": [], "warnings": [], "source": None,
-           "target": None, "cmd": "", "demo": bool(demo)}
+           "target": None, "cmd": "", "demo": bool(demo), "scope": _scope_info()}
 
     saved = (accounts.load() or {}).get("accounts") or []
     srcs = [a for a in saved if a.get("role") == "source"]
@@ -519,13 +570,13 @@ def readiness(demo=False):
         out["problems"] = []
 
     out["ok"] = not out["problems"]
-    out["cmd"] = (_preview_cmd(out["source"], out["target"])
+    out["cmd"] = (_preview_cmd(out["source"], out["target"], out["scope"])
                   if not demo or not (out["source"] or {}).get("synthetic")
                   else "（演示）不会真的执行 share-copy.py")
     return out
 
 
-def _preview_cmd(src, tgt):
+def _preview_cmd(src, tgt, scope=None):
     if not src or not tgt:
         return ""
     parts = ["python", "share-copy.py", "run",
@@ -535,11 +586,24 @@ def _preview_cmd(src, tgt):
              "--target-space", tgt["space_id"] or "<target-space>"]
     if tgt["member_id"]:
         parts += ["--target-member-id", tgt["member_id"]]
+    roots = (scope or {}).get("roots") or []
+    if roots:
+        # 文件里的内容是每轮重新生成的，所以这条命令原样复制到终端也能复现
+        parts += ["--source-roots", "@" + ROOTS_REL]
+    if (scope or {}).get("excluded"):
+        parts += ["--exclude-nodes", "@" + EXCL_REL]
     return " ".join(parts)
 
 
-def build_argv(ready):
-    """从 readiness 的结果组装 argv。**不含任何 scope/勾选集参数** —— 整库同步。"""
+def build_argv(ready, scope="selected"):
+    """从 readiness 的结果组装 argv。
+
+    scope="all"   整库（不传起点，等价于手敲 share-copy.py run）
+    scope="selected"  按勾选集（传 @state/run-roots.txt；没有起点时调用方应拦住）
+
+    起点走文件而不是直接拼进命令行：5000 个 token 会超过 Windows 的 32k 上限，
+    报错还是「命令行太长」这种看不出所以然的。
+    """
     src, tgt = ready["source"], ready["target"]
     argv = [sys.executable, SCRIPT, "run",
             "--source-profile", src["profile"],
@@ -552,6 +616,16 @@ def build_argv(ready):
         argv += ["--target-domain", tgt["domain"]]
     if tgt["member_id"]:
         argv += ["--target-member-id", tgt["member_id"]]
+    if scope != "all":
+        roots = (ready.get("scope") or {}).get("roots") or []
+        if roots:
+            argv += ["--source-roots", "@" + _write_roots_file(roots)]
+    # 跳过与勾选范围正交：整库模式下「跳过」也该生效，否则界面上排除过的文档
+    # 会在下一次整库同步里悄悄回来
+    excluded = (ready.get("scope") or {}).get("excluded") or []
+    if excluded:
+        argv += ["--exclude-nodes", "@" + _write_roots_file(
+            excluded, EXCL_FILE, EXCL_REL, header="本次排除（页面「跳过」的节点）")]
     return argv
 
 
@@ -567,19 +641,24 @@ def current():
     return _CURRENT
 
 
-def start(demo=False, _argv=None):
+def start(demo=False, _argv=None, scope="selected"):
     """开跑。返回 (job|None, err)。
 
     _argv 只给测试用：传一段自定义命令冒充 share-copy.py，验证读取、停止、
     退出码这几条路径，不用真去连飞书。
+
+    scope="selected" 按勾选集，scope="all" 整库。**空勾选不自动退化成整库** ——
+    「我只勾了两篇」和「把整个库推过去」是量级完全不同的事，猜错的代价太大。
+    唯一的例外是首次运行（还没有 source-tree.json），那时根本没有可勾的东西。
     """
     global _CURRENT
+    scope = "all" if str(scope or "").lower() == "all" else "selected"
     with _START_LOCK:
         if _CURRENT and _CURRENT.alive():
             return None, "已有一次同步在跑，等它结束或先点「中止」"
 
         if _argv:
-            job = Job(_argv, title="(test)", demo=False)
+            job = Job(_argv, title="(test)", demo=False, scope=scope)
             _CURRENT = job
             return _real_start(job), ""
 
@@ -587,14 +666,25 @@ def start(demo=False, _argv=None):
         if not ready["ok"]:
             return None, "；".join(ready["problems"]) or "前置检查未通过"
 
+        info = ready.get("scope") or {}
+        if (not demo) and scope == "selected" and not (info.get("roots") or []):
+            if info.get("has_facts"):
+                return None, ("勾选集里没有可同步的节点（都没勾，或者被跳过了）。"
+                              "先勾几项；要整库同步请在确认框里选「整库」")
+            scope = "all"          # 首次运行：没有快照，只能整库首扫
+
         if demo:
             pending, changed = _demo_plan()
-            job = Job([], title="演示运行（源 → 目标）", demo=True)
+            job = Job([], title="演示运行（源 → 目标）", demo=True, scope=scope)
+            job.roots = list(info.get("roots") or []) if scope != "all" else []
             _CURRENT = job
             return _demo_start(job, pending, changed), ""
 
-        job = Job(build_argv(ready),
-                  title=f"{ready['source']['display_name']} → {ready['target']['display_name']}")
+        argv = build_argv(ready, scope=scope)
+        job = Job(argv,
+                  title=f"{ready['source']['display_name']} → {ready['target']['display_name']}",
+                  scope=scope)
+        job.roots = list((info.get("roots") or [])) if scope != "all" else []
         _CURRENT = job
         return _real_start(job), ""
 

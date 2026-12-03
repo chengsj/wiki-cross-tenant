@@ -378,6 +378,65 @@ def test_ancestor_ordering():
 
 
 # ---------------------------------------------------------------------------
+# 排除清单（页面上「跳过」的节点）
+# ---------------------------------------------------------------------------
+
+@check("★ 排除清单摘掉节点及其子孙")
+def test_apply_excludes_subtree():
+    nodes = [
+        (0, node("D", "", True)),
+        (1, node("A", "D")),
+        (1, node("B", "D")),
+        (2, node("B1", "B")),
+    ]
+    kept, dropped, excl = sc.apply_excludes(nodes, ["B"])
+    tokens = [n["node_token"] for _, n in kept]
+    assert tokens == ["D", "A"], tokens
+    assert dropped == 2, dropped
+    assert excl == {"B", "B1"}, excl
+    return "排除 B → B 与 B1 一起摘掉，D/A 保留"
+
+
+@check("★ 被排除的父节点若还有留下的子孙，必须留作结构父节点")
+def test_apply_excludes_keeps_structural_parent():
+    # 用户跳过目录 D，却勾了 D 下面的 A —— 祖先由 --ancestors 补进来
+    nodes = [
+        (0, node("D", "", True)),
+        (1, node("A", "D")),
+        (1, node("B", "D")),
+    ]
+    kept, dropped, _ = sc.apply_excludes(nodes, ["D"], roots=["A"])
+    tokens = [n["node_token"] for _, n in kept]
+    assert tokens == ["D", "A"], tokens
+    assert dropped == 1, dropped
+    return "D 留作结构父节点，A（显式勾中）保留，B 摘掉"
+
+
+@check("排除清单为空时原样返回（不排序、不动顺序）")
+def test_apply_excludes_noop():
+    nodes = [(1, node("A")), (0, node("B", "", True))]
+    kept, dropped, excl = sc.apply_excludes(nodes, [])
+    assert kept is nodes and dropped == 0 and excl == set()
+
+
+@check("★ 被排除的节点不判删除（否则一勾一跳过就把目标端副本回收了）")
+def test_excluded_not_deleted():
+    tree = {"": [node("D", "", True)], "D": [node("A", "D"), node("B", "D")]}
+    use_tree(tree)
+    m = _empty_mapping()
+    for t in ("D", "A", "B"):
+        m["node_mapping"][t] = "dst-" + t
+        m["parents"][t] = {"D": "", "A": "D", "B": "D"}[t]
+    # 本轮扫到了 D 和 A，B 在排除清单里
+    nodes = [(0, node("D", "", True)), (1, node("A", "D"))]
+    new, deleted, out_of_scope, changed, moved, judged = sc._classify_scoped(
+        nodes, {"D"}, m, excluded={"B"})
+    assert deleted == [], f"B 被误判为删除：{deleted}"
+    assert "B" in out_of_scope, out_of_scope
+    return "排除节点归入范围外，deleted 为空"
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     ok, fail = 0, 0

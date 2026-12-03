@@ -421,6 +421,85 @@ def test_api_requires_token():
 
 
 # ---------------------------------------------------------------------------
+# 6. 勾选集 → 起点集（share-copy --source-roots）
+# ---------------------------------------------------------------------------
+
+@check("★ 勾选集折叠成最上层起点")
+def test_sync_roots_collapse():
+    setup()
+    data = store.load_nodes()
+    parent = next(t for t, n in data["nodes"].items() if n.get("title") == "运营手册")
+    kids = store.subtree_tokens(data, parent)
+    store.set_selected(list(data["nodes"]), selected=False)
+    store.set_selected([parent], selected=True, subtree=True)   # 父 + 全部子孙都勾
+
+    info = store.sync_roots(store.load_nodes())
+    assert parent in info["roots"], info["roots"]
+    assert not (set(info["roots"]) & (set(kids) - {parent})), \
+        f"子孙也出现在起点里，会白跑 {len(kids) - 1} 次 list_children"
+    assert info["nodes"] == len(kids), (info["nodes"], len(kids))
+    return f"{info['nodes']} 个勾中 → 折叠为 {len(info['roots'])} 个起点"
+
+
+@check("只勾一个深层文件时，起点就是它自己（祖先由 --ancestors 补）")
+def test_sync_roots_deep_file():
+    setup()
+    data = store.load_nodes()
+    parent = next(t for t, n in data["nodes"].items() if n.get("title") == "运营手册")
+    kids = [t for t in store.subtree_tokens(data, parent) if t != parent]
+    leaf = next(t for t in kids if not data["nodes"][t].get("has_child"))
+
+    store.set_selected(list(data["nodes"]), selected=False)
+    store.set_selected([leaf], selected=True)
+
+    info = store.sync_roots(store.load_nodes())
+    assert info["roots"] == [leaf], info["roots"]
+    assert info["docs"] == 1 and info["dirs"] == 0, info
+    return "起点 = 那一篇本身，docs=1"
+
+
+@check("跳过与墓碑永远不进起点集")
+def test_sync_roots_excludes_skipped():
+    setup()
+    data = store.load_nodes()
+    trashed = [t for t, n in data["nodes"].items() if n["status"] == "trashed"]
+    skipped = [t for t, n in data["nodes"].items() if n["status"] == "skipped"]
+    store.set_selected(list(data["nodes"]), selected=True)
+    for t in skipped:
+        store.set_skipped(t, True)
+
+    info = store.sync_roots(store.load_nodes())
+    picked = set(info["roots"])
+    # 被跳过的节点若还有勾中的子孙，子孙会顶上来当起点（父节点不再覆盖它们）
+    assert not (picked & set(trashed)), "墓碑进了起点集"
+    assert not (picked & set(skipped)), "跳过节点进了起点集"
+    assert info["nodes"] <= len(data["nodes"]) - len(trashed), info["nodes"]
+    return f"排除 {len(trashed)} 个墓碑、{len(skipped)} 个跳过"
+
+
+@check("全部取消勾选时返回空集（由执行层拦住，不自动退化成整库）")
+def test_sync_roots_empty():
+    setup()
+    data = store.load_nodes()
+    store.set_selected(list(data["nodes"]), selected=False)
+    info = store.sync_roots(store.load_nodes())
+    assert info["roots"] == [], info["roots"]
+    assert info["empty"] is True, info
+    return "roots=[], empty=True"
+
+
+@check("nodes.json 不存在时先派生再算起点（否则会被当成空勾选）")
+def test_sync_roots_without_nodes_json():
+    setup()
+    if os.path.exists(store.NODES_PATH):
+        os.unlink(store.NODES_PATH)
+    info = store.sync_roots()          # 不传 data，走 ready()
+    assert info["roots"], "有 source-tree.json 却算出空起点"
+    assert os.path.exists(store.NODES_PATH), "没有顺手把视图派生出来"
+    return f"自动派生后 {len(info['roots'])} 个起点"
+
+
+# ---------------------------------------------------------------------------
 
 def main():
     try:

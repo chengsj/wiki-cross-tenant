@@ -605,6 +605,55 @@ def selected_tokens(data=None):
             if n.get("selected") and n.get("status") not in ("skipped", "trashed")]
 
 
+def sync_roots(data=None):
+    """勾选集 → `share-copy.py --source-roots` 的起点集。
+
+    只保留**最上层**的勾中节点：父节点也勾了的话，从父节点 BFS 就已经覆盖它。
+    不折叠的话，2000 篇的库会传 2000 个起点，每个起点各调一次 list_children ——
+    既白跑请求，又更容易撞限流（99991400）。
+
+    返回的 roots 是有序的（按源端 BFS 顺序），界面上「本次范围」照这个列。
+    """
+    # 用 ready() 而不是 load_nodes()：手工跑过一次 share-copy 之后 nodes.json
+    # 可能还不存在，这时按「勾选集为空」处理会把人挡在门外（其实只是视图没派生）。
+    data = data if data is not None else ready()
+    nodes = data.get("nodes") or {}
+
+    picked = [t for t, n in nodes.items()
+              if n.get("selected") and n.get("status") not in ("skipped", "trashed")]
+    picked_set = set(picked)
+
+    roots = []
+    for t in picked:
+        cur, guard, covered = t, {t}, False
+        while True:
+            p = (nodes.get(cur) or {}).get("parent") or ""
+            if not p or p not in nodes or p in guard:   # 到顶 / 断链 / 成环
+                break
+            if p in picked_set:                          # 祖先也勾了 → 被覆盖
+                covered = True
+                break
+            guard.add(p)
+            cur = p
+        if not covered:
+            roots.append(t)
+
+    roots.sort(key=lambda t: _sort_key(nodes[t]))
+    dirs = sum(1 for t in picked if nodes[t].get("has_child"))
+    docs = len(picked) - dirs
+    # 「跳过」是排除清单，与勾选范围正交：勾了目录又跳过其中一篇时必须靠它
+    excluded = [t for t, n in nodes.items() if n.get("skipped")]
+    return {
+        "roots": roots,
+        "nodes": len(picked),
+        "docs": docs,
+        "dirs": dirs,
+        "excluded": excluded,
+        "estimate_sec": docs * 4 + dirs,     # 目录本身也是一篇，但没有正文，按 1 秒估
+        "empty": not picked,
+    }
+
+
 def ancestors(data, token):
     """自下而上的祖先链（不含自身）。父指针成环时停下。"""
     nodes = (data or {}).get("nodes") or {}

@@ -698,3 +698,19 @@ table.scopes tr.miss td.cap { color: var(--err); }
   .run-log { height: 40vh; }
   .run-top { padding: 12px; }
 }
+
+/* ============================================================
+   确认框 · 同步范围单选
+   ============================================================ */
+
+label.radio {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 8px 10px; margin-bottom: 6px;
+  border: 1px solid var(--border); border-radius: 8px;
+  font-size: 12.5px; color: var(--text-2); cursor: pointer;
+  line-height: 1.55;
+}
+label.radio:hover { border-color: var(--border-strong); background: var(--panel-2); }
+label.radio input { margin: 2px 0 0; accent-color: var(--accent); flex-shrink: 0; width: auto; }
+label.radio b { color: var(--text); font-variant-numeric: tabular-nums; }
+label.radio:has(input:checked) { border-color: var(--accent); background: var(--accent-weak); }

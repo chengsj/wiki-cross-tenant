@@ -665,7 +665,9 @@
       h += '<button class="btn primary" data-action="switch-view" data-view="run">同步进行中…</button>';
     } else {
       h += '<button class="btn primary" data-action="tree-start"'
-         + ' title="按整个知识库执行一次增量同步（勾选集还没接进来）">开始同步</button>';
+         + ' title="' + (sel ? '只同步勾中的范围（' + sel + ' 项）'
+                             : '勾选为空：接下来只能整库同步') + '">'
+         + (sel ? '同步已选 ' + sel + ' 项' : '开始同步') + '</button>';
     }
     $('#tree-foot').innerHTML = h;
   }
@@ -982,6 +984,7 @@
       }
       m += '</div>';
       if (job.error) m += '<p class="hint err">' + esc(job.error) + '</p>';
+      m += '<p class="hint">' + scopeText(job) + '</p>';
       m += '<p class="hint mono run-cmd" title="可复制到终端复现">' + esc(job.cmd) + '</p>';
       if (job.log_path) {
         m += '<p class="hint">日志文件 <span class="mono">' + esc(job.log_path) + '</span></p>';
@@ -999,17 +1002,52 @@
         m += '</ul>';
       }
       if (r2.cmd) m += '<p class="hint mono run-cmd" title="可复制到终端复现">' + esc(r2.cmd) + '</p>';
-      m += '<p class="hint">本次按<strong>整个知识库</strong>同步（勾选集还没接进来）；'
-         + '与命令行执行 <code>share-copy.py run</code> 完全等价。</p>';
+      var sc = r2.scope || {};
+      var n = sc.nodes || 0;
+      if (n > 0) {
+        m += '<p class="hint">待同步范围：已勾选 <b>' + n + '</b> 项（'
+          + (sc.docs || 0) + ' 篇文档'
+          + ((sc.dirs || 0) ? ' · ' + sc.dirs + ' 个目录' : '')
+          + '），折叠后 <b>' + (sc.roots || []).length + '</b> 个起点。开始时可改成整库。</p>';
+      } else if (sc.has_facts === false) {
+        m += '<p class="hint">还没有目录快照：首次运行会整库扫描一遍，之后就能按勾选同步。</p>';
+      } else {
+        m += '<p class="hint">勾选集为空：这次只能整库同步（开始前会再确认一次）。</p>';
+      }
     }
     metaEl.innerHTML = m;
+  }
+
+  function scopeText(job) {
+    if (!job || !job.scope) return '';
+    if (job.scope === 'all') return '本次按<strong>整个知识库</strong>同步（忽略勾选）。';
+    var n = (job.roots || []).length;
+    return '本次按<strong>勾选范围</strong>同步：折叠后 ' + n + ' 个起点'
+      + '（清单写在 <span class="mono">state/run-roots.txt</span>，可复制到终端复现）。';
   }
 
   function askStart() {
     var r = run.ready;
     if (!r || !r.can_run) { toast('前置条件未满足，先看阻断项', 'err'); return; }
-    var body = '<p>这次会把源知识库的<strong>全部节点</strong>增量同步到目标端（勾选集还没接进来）。</p>'
-      + '<dl class="kv">'
+    var sc = r.scope || {};
+    var n = sc.nodes || 0;
+    var roots = (sc.roots || []).length;
+    var canSel = n > 0;
+    var mix = (sc.docs || 0) + ' 篇文档'
+      + ((sc.dirs || 0) ? ' · ' + sc.dirs + ' 个目录' : '');
+    var body = '';
+    if (canSel) {
+      body += '<p class="hint">这次同步的范围：</p>'
+        + '<label class="radio"><input type="radio" name="run-scope" value="selected" checked>'
+        + '<span>按勾选 —— <b>' + n + '</b> 项（' + mix + '），折叠后 <b>' + roots + '</b> 个起点</span></label>'
+        + '<label class="radio"><input type="radio" name="run-scope" value="all">'
+        + '<span>整库 —— 忽略勾选，扫描整个源知识库</span></label>';
+    } else {
+      body += '<p>勾选集里没有可同步的节点，这次只能<strong>整库</strong>同步'
+        + (sc.has_facts === false ? '（还没有目录快照，首次运行本来就只能整库首扫）' : '') + '。</p>'
+        + '<input type="hidden" name="run-scope" value="all">';
+    }
+    body += '<dl class="kv">'
       + '<dt>源</dt><dd>' + esc(r.source.display_name) + ' · <span class="mono">' + esc(r.source.space_id) + '</span></dd>'
       + '<dt>目标</dt><dd>' + esc(r.target.display_name) + ' · <span class="mono">' + esc(r.target.space_id) + '</span></dd>'
       + '</dl>'
@@ -1021,13 +1059,15 @@
   }
 
   function doStart() {
+    var picked = document.querySelector('input[name="run-scope"]:checked');
+    var scope = picked ? picked.value : 'all';
     closeModal();
     if (run.busy) return;
     run.busy = true;
     renderRun();
-    api('/api/run/start', { method: 'POST', body: {} }).then(function (p) {
+    api('/api/run/start', { method: 'POST', body: { scope: scope } }).then(function (p) {
       closeLogAndReset(p);
-      toast('已开始同步', 'ok');
+      toast(scope === 'all' ? '已开始整库同步' : '已开始同步勾选范围', 'ok');
     }).catch(function (e) {
       toast('无法开始：' + e.message, 'err');
       loadReady();

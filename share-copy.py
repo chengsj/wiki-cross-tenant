@@ -193,6 +193,76 @@ def root_tokens(args):
     return set(resolve_roots(args))
 
 
+def resolve_excludes(args):
+    """排除清单（页面上「跳过」的节点）。
+
+    与 --source-roots 的区别：起点是「从哪开始扫」，排除是「扫到了也别管」。
+    只勾了目录、但其中某一篇被跳过时，只能靠这个清单把那一篇摘出来 ——
+    否则「跳过」在界面上是个说法，实际照样复制过去。
+    """
+    raw = []
+    for item in (getattr(args, "exclude_nodes", None) or []):
+        raw.extend(_split_tokens(item))
+    out, seen = [], set()
+    for t in raw:
+        t = (t or "").strip()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def apply_excludes(nodes, excludes, roots=None):
+    """从节点列表里摘掉被排除的节点及其子孙，返回 (kept, dropped, excl_set)。
+
+    两条例外，都是为了让「排除」不把结构搞坏：
+
+    1. **显式勾中的起点优先**。用户跳过了目录 D、却勾了里面的 A 时，D 的排除
+       会把 A 一起带走 —— 但 A 是明确要迁的，得捞回来。
+    2. **留下的节点必须能走到根**。被排除的 D 若还挂着留下的子孙，D 要留作
+       结构父节点，否则那篇 copy 会以 parent-missing 失败。
+    """
+    if not excludes:
+        return nodes, 0, set()
+
+    by_token = {n.get("node_token") or "": n for _, n in nodes}
+    kids = {}
+    for _, n in nodes:
+        kids.setdefault(n.get("parent_node_token") or "", []).append(n.get("node_token") or "")
+
+    excl = set()
+    stack = [t for t in excludes if t in by_token]
+    while stack:
+        t = stack.pop()
+        if t in excl:
+            continue
+        excl.add(t)
+        stack.extend(kids.get(t, []))
+
+    for r in [x for x in (roots or []) if x in excl]:
+        stack = [r]
+        while stack:                       # 起点及其子树的排除一律撤销
+            t = stack.pop()
+            excl.discard(t)
+            stack.extend(kids.get(t, []))
+
+    parent_of = {n.get("node_token") or "": n.get("parent_node_token") or "" for _, n in nodes}
+    kept = [(d, n) for d, n in nodes if (n.get("node_token") or "") not in excl]
+    # 把「留下的节点」的祖先链重新捞回来（只做结构，不多迁别的东西）
+    rescue = set()
+    for _, n in kept:
+        p = n.get("parent_node_token") or ""
+        while p and p in excl and p not in rescue:
+            rescue.add(p)
+            p = parent_of.get(p, "")
+    if rescue:
+        excl -= rescue
+        kept = [(d, n) for d, n in nodes if (n.get("node_token") or "") not in excl]
+        kept.sort(key=lambda x: x[0])
+
+    return kept, len(nodes) - len(kept), excl
+
+
 def collect_ancestors(node, space_id, profile, cache=None, max_depth=20):
     """沿 parent_node_token 向上收集祖先，返回 [顶级, …, 直接父]（不含自身）。
 
@@ -499,7 +569,7 @@ def _list_target_children(space_id, parent_token, profile):
 MISSING_PARENT = object()  # 区分「父节点字段缺失」与「父节点为空（挂在顶级）」
 
 
-def _classify_scoped(nodes, listed_parents, m):
+def _classify_scoped(nodes, listed_parents, m, excluded=None):
     """按「父节点是否列举成功」把 mapping 里的节点分成三态。
 
     返回 (new_nodes, deleted, out_of_scope, changed, moved, judged_total)
@@ -513,6 +583,10 @@ def _classify_scoped(nodes, listed_parents, m):
 
     listed_parents 为 None 表示「未知」（如 --use-cached-tree 用缓存树），
     此时一律不判删除 —— 宁可漏判，不可误删。
+
+    excluded 是被用户排除（--exclude-nodes）的节点：它们「本轮没扫到」是
+    用户的选择，不是源端删了 —— 必须归入范围外，否则一勾一跳过就把目标端
+    的副本回收了。
 
     旧实现是全局差集 mapping - 本轮BFS，隐含「BFS 结果 = 全集」；一旦按选择
     同步（或只是换个 --source-root），范围外的历史节点会被整批误判为删除。
@@ -545,9 +619,13 @@ def _classify_scoped(nodes, listed_parents, m):
 
     in_scope_alive = sum(1 for nt in current_src_nodes if nt in m["node_mapping"])
     deleted, out_of_scope = [], []
+    excluded = excluded or set()
 
     for src_nt in m["node_mapping"]:
         if src_nt in current_src_nodes:
+            continue
+        if src_nt in excluded:
+            out_of_scope.append(src_nt)          # 用户排除的，别当成删除
             continue
         parent = m.get("parents", {}).get(src_nt, MISSING_PARENT)
         if parent is MISSING_PARENT:
@@ -956,6 +1034,13 @@ def cmd_run(args):
             # depth 0 且排在前面：稳定排序会保证祖先先于它们的孩子被处理
             nodes = [(0, a) for a in extra] + nodes
 
+    # 1.6) 排除清单：页面上被「跳过」的节点，扫到了也不处理
+    excl_set = set()
+    excludes = resolve_excludes(args)
+    if excludes:
+        nodes, dropped_n, excl_set = apply_excludes(nodes, excludes, roots=roots)
+        log(f"按排除清单跳过 {dropped_n} 个节点（含其子孙）；已在目标端的副本保持不动")
+
     # 按 depth 排序，父先于子
     nodes.sort(key=lambda x: x[0])
 
@@ -971,7 +1056,8 @@ def cmd_run(args):
     if is_incremental:
         log("=== 增量模式 ===")
         (new_nodes, deleted, out_of_scope,
-         changed_nodes, moved_nodes, judged_total) = _classify_scoped(nodes, listed_parents, m)
+         changed_nodes, moved_nodes, judged_total) = _classify_scoped(
+            nodes, listed_parents, m, excluded=excl_set)
         log(f"分类结果: 新增={len(new_nodes)} 消失={len(deleted)} 范围外={len(out_of_scope)} "
             f"变更={len(changed_nodes)} 移动={len(moved_nodes)}")
         if out_of_scope:
@@ -1301,6 +1387,9 @@ def main():
                    help="选了深层节点时怎么处理祖先：copy=连同祖先一起迁（默认，保留层级）；"
                         "flat=只迁选中的，挂到 --target-root 下")
     p.add_argument("--target-root", default="", help="目标侧挂载父节点；空=顶级")
+    p.add_argument("--exclude-nodes", action="append", default=None, metavar="LIST",
+                   help="排除清单：a,b,c 或 @file。扫到了也不迁（不动目标端已有副本）；"
+                        "用于「勾了目录、但跳过其中几篇」")
     p.add_argument("--source-domain", default="")
     p.add_argument("--target-domain", default="")
     p.add_argument("--target-member-id", default="",
