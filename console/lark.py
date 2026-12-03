@@ -86,9 +86,17 @@ def ensure_path():
 
 
 def cli_version():
+    """只要版本号本身。lark-cli 输出是「lark-cli version 1.0.100」，
+    调用方（页面徽标）已经写了 lark-cli 前缀，原样透出会显示成
+    「lark-cli lark-cli version 1.0.100」。"""
     try:
         r = _run(["--version"], timeout=15)
-        return (r.out or r.err or "").strip().splitlines()[0][:80]
+        line = (r.out or r.err or "").strip().splitlines()[0][:80] if (r.out or r.err) else ""
+        for prefix in ("lark-cli version ", "lark-cli v", "lark-cli "):
+            if line.lower().startswith(prefix.strip().lower()):
+                line = line[len(prefix.strip()):].strip()
+                break
+        return line
     except Exception:
         return ""
 
@@ -220,7 +228,29 @@ def _run(args, stdin_text=None, timeout=90, extra_env=None):
         raise LarkCliUnavailable("lark-cli 无法执行（文件不存在）")
     except OSError as e:
         return CliResult(-1, "", f"无法执行 lark-cli: {e}")
+    _debug_dump(args, argv, proc)
     return CliResult(proc.returncode, proc.stdout, proc.stderr)
+
+
+def _debug_dump(args, argv, proc):
+    """排障用：设 LARK_DEBUG_LOG=<文件> 时把每次调用的真实 argv 与输出追加进去。
+
+    只在环境变量存在时写，默认不产生任何副作用；用来回答「界面上只看到
+    退出码 5、没有任何输出」这类问题 —— 猜测没用，argv 和 stderr 才是证据。
+    """
+    path = os.environ.get("LARK_DEBUG_LOG", "").strip()
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "args": list(args), "argv": argv, "rc": proc.returncode,
+                "cwd": os.getcwd(),
+                "out": (proc.stdout or "")[:400],
+                "err": (proc.stderr or "")[:400],
+            }, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
 
 
 def _redact(text, *secrets):

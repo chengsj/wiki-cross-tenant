@@ -18,6 +18,11 @@ sys.path.insert(0, os.path.join(ROOT, "console"))
 
 import store  # noqa: E402
 
+# 与真实 state/ 彻底隔离：reconcile(prev=None) 的语义是「读磁盘上的 nodes.json」，
+# 不隔离的话，开发机上只要跑过一次真实同步，这里的「无 prev」用例就会读到那份
+# nodes.json，历史失败被 since 过滤掉，用例随机变红（2026-12-03 踩到）。
+store.set_state_dir(tempfile.mkdtemp(prefix="wiki-store-test-"))
+
 CHECKS = []
 
 

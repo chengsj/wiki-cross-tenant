@@ -209,10 +209,42 @@ def _api_once(method, path, params=None, data=None, profile=None, as_user=True, 
     if data is not None:
         args += ["--data", json.dumps(data, ensure_ascii=False)]
     res = lark_cli(args, profile=profile, as_user=as_user, timeout=timeout)
-    code = res.get("code")
-    if code != 0:
-        raise LarkCliError(code, res.get("msg") or res.get("error") or "", raw=res)
+    ok, code, emsg = _unwrap(res)
+    if not ok:
+        raise LarkCliError(code, emsg, raw=res)
     return res.get("data") or {}
+
+
+def _unwrap(res):
+    """把一次 lark-cli 的 JSON 结果归一成 (ok, code, msg)。
+
+    两种返回形状都要认（实测 2026-12-03）：
+      旧版  {"code": 0, "data": {...}, "msg": "success"}
+      新版  {"ok": true, "identity": "user", "data": {...}}
+    新版**没有** code 字段，早期代码用 `res.get("code") != 0` 判断，
+    会把每一次成功都当成失败（报 `[None] `，连错误信息都没有）。
+    失败时新版把错误放在 error 里：{"ok": false, "error": {"code": 99991679, "message": "..."}}
+    """
+    err = res.get("error")
+    ecode = None
+    emsg = ""
+    if isinstance(err, dict):
+        ecode = err.get("code")
+        emsg = err.get("message") or err.get("msg") or ""
+    elif isinstance(err, str):
+        emsg = err
+
+    code = res.get("code")
+    if code is None:
+        code = ecode
+    msg = res.get("msg") or emsg
+
+    # 有 ok 就信 ok；没有再退回 code（旧版没有 ok，成功时 code=0）
+    if res.get("ok") is False:
+        return False, code, msg or "调用失败"
+    if code not in (None, 0):
+        return False, code, msg or "调用失败"
+    return True, code or 0, msg
 
 
 def api_paged(method, path, params=None, profile=None, as_user=True, item_key="items", page_size=50, timeout=60):
