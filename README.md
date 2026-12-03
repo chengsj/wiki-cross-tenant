@@ -11,6 +11,8 @@
 
 ## 两种用法
 
+> **第一次做迁移？** 照 **[docs/runbook.md](docs/runbook.md)** 走 —— 8 步填表式手册，从建应用到验收逐条给命令，只有第 0 步需要你填东西。
+
 | 方式 | 适合 | 入口 |
 |---|---|---|
 | **本地控制台**（推荐） | 日常增量同步、看目录状态、勾选范围、失败重试 | `python sync-console.py` → 见 [docs/console-usage.md](docs/console-usage.md) |
