@@ -341,7 +341,7 @@ def _demo_start(job, pending, changed):
         try:
             job.open_log()
             job.emit(f"$ {job.command_line()}", "sys")
-            job.emit(f"范围: {'整库' if job.scope == 'all' else '按勾选'}"
+            job.emit(f"范围: { {'all': '整库', 'retry': '单篇重试'}.get(job.scope, '按勾选') }"
                      f"（演示数据，不连网）", "sys")
             roots_desc = ("(top)" if job.scope == "all"
                           else f"({len(job.roots)} 个起点)")
@@ -643,7 +643,7 @@ def current():
     return _CURRENT
 
 
-def start(demo=False, _argv=None, scope="selected"):
+def start(demo=False, _argv=None, scope="selected", tokens=None):
     """开跑。返回 (job|None, err)。
 
     _argv 只给测试用：传一段自定义命令冒充 share-copy.py，验证读取、停止、
@@ -652,9 +652,15 @@ def start(demo=False, _argv=None, scope="selected"):
     scope="selected" 按勾选集，scope="all" 整库。**空勾选不自动退化成整库** ——
     「我只勾了两篇」和「把整个库推过去」是量级完全不同的事，猜错的代价太大。
     唯一的例外是首次运行（还没有 source-tree.json），那时根本没有可勾的东西。
+
+    tokens 非空表示「单篇重试」：只把这几篇当起点，其余一律不扫描
+    （于是全部落进 out_of_scope，不会被判删除）。
     """
     global _CURRENT
     scope = "all" if str(scope or "").lower() == "all" else "selected"
+    tokens = [str(t).strip() for t in (tokens or []) if str(t).strip()]
+    if tokens:
+        scope = "retry"
     with _START_LOCK:
         if _CURRENT and _CURRENT.alive():
             return None, "已有一次同步在跑，等它结束或先点「中止」"
@@ -669,7 +675,14 @@ def start(demo=False, _argv=None, scope="selected"):
             return None, "；".join(ready["problems"]) or "前置检查未通过"
 
         info = ready.get("scope") or {}
-        if (not demo) and scope == "selected" and not (info.get("roots") or []):
+        if scope == "retry":
+            info = dict(info)
+            info.update({"roots": tokens, "nodes": len(tokens), "docs": len(tokens),
+                         "dirs": 0, "estimate_sec": len(tokens) * 4, "empty": False})
+            ready = dict(ready)
+            ready["scope"] = info
+            ready["cmd"] = _preview_cmd(ready["source"], ready["target"], info)
+        elif (not demo) and scope == "selected" and not (info.get("roots") or []):
             if info.get("has_facts"):
                 return None, ("勾选集里没有可同步的节点（都没勾，或者被跳过了）。"
                               "先勾几项；要整库同步请在确认框里选「整库」")
@@ -677,7 +690,8 @@ def start(demo=False, _argv=None, scope="selected"):
 
         if demo:
             pending, changed = _demo_plan()
-            job = Job([], title="演示运行（源 → 目标）", demo=True, scope=scope)
+            title = "演示重试（单篇）" if scope == "retry" else "演示运行（源 → 目标）"
+            job = Job([], title=title, demo=True, scope=scope)
             job.roots = list(info.get("roots") or []) if scope != "all" else []
             _CURRENT = job
             return _demo_start(job, pending, changed), ""

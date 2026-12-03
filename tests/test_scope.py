@@ -419,6 +419,21 @@ def test_apply_excludes_noop():
     assert kept is nodes and dropped == 0 and excl == set()
 
 
+@check("成功复制后清掉该节点的旧失败记录（否则重试成功还红着）")
+def test_clear_failure_on_success():
+    m = _empty_mapping()
+    m["failures"] = [
+        {"node_token": "A", "stage": "copy", "error": "99991679"},
+        {"node_token": "B", "stage": "copy", "error": "timeout"},
+    ]
+    sc._clear_failure(m, "A")
+    tokens = [f["node_token"] for f in m["failures"]]
+    assert tokens == ["B"], tokens
+    sc._clear_failure(m, "C")          # 不存在的节点不该报错
+    assert len(m["failures"]) == 1
+    return "只删目标节点的那条，其它保留"
+
+
 @check("★ 被排除的节点不判删除（否则一勾一跳过就把目标端副本回收了）")
 def test_excluded_not_deleted():
     tree = {"": [node("D", "", True)], "D": [node("A", "D"), node("B", "D")]}

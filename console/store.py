@@ -267,16 +267,29 @@ def refresh(now=None):
     return data
 
 
+def _view_is_stale():
+    """mapping.json 比 nodes.json 新 —— 说明中间跑过一轮，视图已经落后了。"""
+    try:
+        return os.path.getmtime(MAPPING_PATH) > os.path.getmtime(NODES_PATH)
+    except OSError:
+        return False
+
+
 def ready(now=None):
     """取当前视图；nodes.json 不存在就先派生一次。
 
     「第一次打开页面什么都没看到」是最常见的困惑，所以不要求用户先跑命令。
+
+    另外：跑完一轮之后 mapping 比视图新，这里顺手重算 —— 否则「重试成功了但
+    界面还红着」，用户会以为工具坏了。勾选与跳过是用户字段，重算会原样保留。
     """
     data = load_nodes()
     if not (data.get("nodes") or {}):
         tree = read_json(TREE_PATH, {})
         if tree.get("nodes"):
             data = refresh(now=now)
+    elif _view_is_stale():
+        data = refresh(now=now)
     return data
 
 

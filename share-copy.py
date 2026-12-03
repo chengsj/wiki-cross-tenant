@@ -865,6 +865,7 @@ def _do_update_node(depth, n, m, args, target_member_id, trash_token):
     m["obj_mapping"][src_ot] = new_ot
     m["obj_type"][new_ot] = new_type
     m["edit_times"][src_nt] = str(n.get("obj_edit_time") or "")
+    _clear_failure(m, src_nt)
 
     # 记录旧目标token → 新目标token的映射，供 fix-mentions 改写其他文档中的死链
     # 不能放在 node_mapping/obj_mapping 里，否则下次增量会误判为消失节点
@@ -1206,6 +1207,7 @@ def cmd_run(args):
         m["obj_mapping"][ot] = new_ot
         m["obj_type"][new_ot] = new_type
         m["edit_times"][nt] = str(n.get("obj_edit_time") or "")
+        _clear_failure(m, nt)        # 这篇已经成了，旧的失败记录不该再让它显示红色
         log(f"  → node={new_nt} obj={new_ot} type={new_type}")
 
         # 2.5) bitable 异步等待
@@ -1306,6 +1308,19 @@ def _record_failure(m, n, stage, error):
         "error": error,
         "at": datetime.now().isoformat(timespec="seconds"),
     })
+
+
+def _clear_failure(m, node_token):
+    """节点成功了就把它的旧失败记录删掉。
+
+    failures 是累积的（保留历史便于排查），但界面按「最近一条」判状态：
+    不清的话，重试成功之后那篇还会红着，用户会以为重试没用。
+    """
+    if not node_token:
+        return
+    kept = [f for f in m.get("failures", []) if f.get("node_token") != node_token]
+    if len(kept) != len(m.get("failures", [])):
+        m["failures"] = kept
 
 
 # ---------------------------------------------------------------------------

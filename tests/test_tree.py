@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -486,6 +487,27 @@ def test_sync_roots_empty():
     assert info["roots"] == [], info["roots"]
     assert info["empty"] is True, info
     return "roots=[], empty=True"
+
+
+@check("★ mapping 比视图新时自动重算（跑完一轮界面不该还是旧状态）")
+def test_ready_autorefresh():
+    setup()
+    data = store.load_nodes()
+    token = next(iter((store.read_json(store.MAPPING_PATH, {}) or {}).get("node_mapping") or {}))
+    before = data["nodes"][token].get("selected")
+
+    mp = store.read_json(store.MAPPING_PATH, {})
+    mp["node_mapping"][token] = "dst-CHANGED"
+    store.atomic_write(store.MAPPING_PATH, mp)
+    # 显式把 mtime 推到未来，避免同一秒内文件系统时间精度导致比较失败
+    future = time.time() + 5
+    os.utime(store.MAPPING_PATH, (future, future))
+
+    fresh = store.ready()
+    assert fresh["nodes"][token]["dst_node_token"] == "dst-CHANGED", \
+        fresh["nodes"][token].get("dst_node_token")
+    assert fresh["nodes"][token].get("selected") == before, "重算把用户勾选弄丢了"
+    return "视图跟着 mapping 走，勾选保留"
 
 
 @check("nodes.json 不存在时先派生再算起点（否则会被当成空勾选）")

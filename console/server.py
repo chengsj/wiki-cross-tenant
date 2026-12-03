@@ -366,6 +366,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if path == "/api/run/stop" and method == "POST":
             self._run_stop()
             return
+        if path == "/api/run/retry" and method == "POST":
+            self._run_retry()
+            return
 
         if path == "/api/runs" and method in ("GET", "HEAD"):
             self._runs_list(query)
@@ -642,6 +645,34 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         snap = job.snapshot()
         audit(f"run started id={snap['id']} scope={snap['scope']} "
               f"roots={len(snap['roots'])} demo={snap['demo']} cmd={snap['cmd'][:300]}")
+        self._json(200, {"ok": True, "job": snap, "lines": [], "next": 0, "first": 0})
+
+    def _run_retry(self):
+        """单篇重试：只把这一篇当起点重跑一次。
+
+        只允许对「失败」节点用 —— 对成功节点重跑会复制出第二份副本，
+        对已跳过的节点重跑则与用户的排除意图冲突。
+        """
+        body = self._read_json()
+        token = str(body.get("token") or "").strip()
+        audit(f"POST /api/run/retry token={token[:12]}")
+        if not token:
+            self._err(400, "缺少 token")
+            return
+        data = store.ready()
+        node = (data.get("nodes") or {}).get(token)
+        if not node:
+            self._err(404, "树里没有这个节点，请先刷新目录")
+            return
+        if node.get("status") != "failed":
+            self._err(400, f"只有「失败」节点能单独重试（当前是 {node.get('status_label') or node.get('status')}）")
+            return
+        job, err = runner.start(demo=self._demo, tokens=[token])
+        if err:
+            self._err(409 if "在跑" in err else 400, err)
+            return
+        snap = job.snapshot()
+        audit(f"retry started id={snap['id']} token={token[:12]}")
         self._json(200, {"ok": True, "job": snap, "lines": [], "next": 0, "first": 0})
 
     def _run_stop(self):

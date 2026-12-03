@@ -625,6 +625,10 @@
     h += n.dst_node_token
       ? '<a class="lnk" target="_blank" rel="noreferrer noopener" href="' + esc(dstUrl(n)) + '">目标</a>'
       : '<span class="lnk off">目标</span>';
+    if (n.status === 'failed') {
+      h += '<button class="lnk" data-action="tree-retry" data-token="' + esc(n.token) + '"'
+         + ' title="只重跑这一篇">重试</button>';
+    }
     if (n.status !== 'trashed') {
       h += '<button class="lnk" data-action="tree-skip" data-token="' + esc(n.token) + '"'
          + ' data-skip="' + (n.skipped ? '0' : '1') + '">' + (n.skipped ? '恢复' : '跳过') + '</button>';
@@ -1108,8 +1112,44 @@
     }).catch(function (e) { toast('中止失败：' + e.message, 'err'); });
   }
 
-  // ---------- 页面 4 · 运行历史 ----------
+  function findNode(token, list) {
+    list = list || ((tree.payload && tree.payload.tree) || []);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].token === token) return list[i];
+      var hit = findNode(token, list[i].children || []);
+      if (hit) return hit;
+    }
+    return null;
+  }
 
+  function askRetry(token) {
+    var n = findNode(token);
+    if (!n) { toast('树里找不到这个节点，先刷新', 'err'); return; }
+    var detail = '';
+    if (n.error) {
+      detail = (n.error.stage || '') + ' · ' + (n.error.error || '');
+    }
+    var body = '<p>只重跑这一篇：<strong>' + esc(n.title) + '</strong></p>'
+      + (detail ? '<p class="hint mono">' + esc(String(detail).slice(0, 300)) + '</p>' : '')
+      + '<p class="hint">它会被当作唯一起点：其它节点本轮不扫描，也不会因为「没扫到」被判删除。</p>'
+      + '<p class="hint">已经被「跳过」的其它节点仍然按跳过处理。</p>';
+    openModal('重试这一篇？', body,
+      '<button class="btn ghost" data-action="close-modal">取消</button>'
+      + '<button class="btn primary" data-action="run-retry" data-token="' + esc(token) + '">开始重试</button>');
+  }
+
+  function doRetry(token) {
+    closeModal();
+    api('/api/run/retry', { method: 'POST', body: { token: token } }).then(function (p) {
+      closeLogAndReset(p);
+      switchView('run');
+      toast('已开始重试这一篇', 'ok');
+    }).catch(function (e) {
+      toast('重试失败：' + e.message, 'err');
+    });
+  }
+
+  // ---------- 页面 4 · 运行历史 ----------
   var runs = { data: null, loading: false, err: '' };
 
   var RUN_STATUS = {
@@ -1316,6 +1356,8 @@
     }
 
     if (action === 'tree-skip') { skipNode(btn.dataset.token); return; }
+    if (action === 'tree-retry') { askRetry(btn.dataset.token); return; }
+    if (action === 'run-retry') { doRetry(btn.dataset.token); return; }
     if (action === 'tree-refresh') { refreshTree(btn); return; }
     if (action === 'tree-expand') { expandAll(false); return; }
     if (action === 'tree-collapse') { expandAll(true); return; }

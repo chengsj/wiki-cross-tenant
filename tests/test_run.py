@@ -700,6 +700,64 @@ def test_http_tree_untouched():
     return "tree 与 run 各自正常"
 
 
+@check("★ 单篇重试：只把这一篇当起点，scope=retry")
+def test_start_retry_single_token():
+    reset()
+    use_demo_state()
+    try:
+        data = store.load_nodes()
+        failed = [t for t, n in data["nodes"].items() if n["status"] == "failed"]
+        assert failed, "演示数据里应当有失败节点"
+        save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1"))
+        box, pat = fake_real_start()
+        with pat, patch(runner.lark, "profile_list",
+                        fake_login({"src": "valid", "tgt": "valid"})):
+            job, err = runner.start(tokens=[failed[0]])
+        assert job and not err, err
+        assert box["scope"] == "retry", box
+        assert box["roots"] == [failed[0]], box
+        with open(runner.ROOTS_FILE, encoding="utf-8") as f:
+            lines = [x.strip() for x in f if x.strip() and not x.startswith("#")]
+        assert lines == [failed[0]], lines
+        # 重试也只跑这一篇：不带整库的其它起点
+        assert len(lines) == 1, lines
+        return "起点只有那一篇"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
+@check("接口层：/api/run/retry 只认「失败」节点；成功后状态要能刷新")
+def test_http_retry_guard():
+    reset()
+    use_demo_state()
+    try:
+        tok = _SRV.get("token") or http("GET", "/api/run")[1].get("token")
+        data = store.load_nodes()
+        failed = next(t for t, n in data["nodes"].items() if n["status"] == "failed")
+        synced = next(t for t, n in data["nodes"].items() if n["status"] == "synced")
+
+        code, e = http("POST", "/api/run/retry", token=tok, body={"token": synced})
+        assert code == 400 and "失败" in e["error"], (code, e)
+        code, e2 = http("POST", "/api/run/retry", token=tok, body={"token": "nope"})
+        assert code == 404, (code, e2)
+        code, e3 = http("POST", "/api/run/retry", token=tok, body={})
+        assert code == 400, (code, e3)
+
+        code, p = http("POST", "/api/run/retry", token=tok, body={"token": failed})
+        assert code == 200 and p["job"]["scope"] == "retry", (code, p)
+        assert p["job"]["roots"] == [failed], p["job"]["roots"]
+
+        t0 = time.time()
+        while time.time() - t0 < 20:
+            job = runner.current()
+            if not job or not job.alive():
+                break
+            time.sleep(0.1)
+        return "成功节点 400 / 不存在 404 / 失败节点 200（scope=retry）"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
 @check("接口层：/api/runs 要令牌；坏 run_id 给 404 而不是 500")
 def test_http_runs():
     tok = _SRV.get("token")

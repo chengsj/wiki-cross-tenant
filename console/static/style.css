@@ -493,7 +493,7 @@ table.scopes tr.miss td.cap { color: var(--err); }
 /* 表头与数据行用同一套栅格，列才对得齐 */
 .tree-head, .tree-row {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr) 78px 108px 100px 124px;
+  grid-template-columns: 34px minmax(0, 1fr) 72px 104px 96px 168px;
   align-items: center;
   gap: 8px;
 }
@@ -580,7 +580,7 @@ table.scopes tr.miss td.cap { color: var(--err); }
 .st.trashed  { color: var(--muted); }
 .st.trashed  .dot { background: var(--border-strong); }
 
-.c-act { display: flex; gap: 6px; justify-content: flex-end; }
+.c-act { display: flex; gap: 6px; justify-content: flex-end; white-space: nowrap; }
 .c-act .lnk {
   font-size: 12px; color: var(--accent); text-decoration: none;
   padding: 2px 5px; border-radius: 5px;
@@ -603,7 +603,7 @@ table.scopes tr.miss td.cap { color: var(--err); }
 .tree-legend { margin-top: 12px; line-height: 1.7; }
 
 @media (max-width: 820px) {
-  .tree-head, .tree-row { grid-template-columns: 30px minmax(0, 1fr) 96px 124px; }
+  .tree-head, .tree-row { grid-template-columns: 30px minmax(0, 1fr) 96px 150px; }
   .c-type, .c-time { display: none; }
   .tree-head .c-type, .tree-head .c-time { display: none; }
   .tabs { margin-left: 0; }
