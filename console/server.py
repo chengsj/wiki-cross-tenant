@@ -38,7 +38,7 @@ STATIC_DIR = os.path.join(ROOT, "console", "static")
 LOG_DIR = os.path.join(ROOT, "console", "logs")
 
 # 版本只在这里定义一次：页脚、Server 头、/api/meta 都取它，避免三处各写一个数
-VERSION = "1.0"
+VERSION = "1.1"
 
 MAX_BODY = 256 * 1024          # 表单最多 256KB，超过直接断
 _REQUEST_ID = 0

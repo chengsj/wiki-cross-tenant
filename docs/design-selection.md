@@ -1,6 +1,6 @@
 # 按选择同步（目录 / 文件级）· 设计方案
 
-> 状态：**已全部落地（v1.0）**——勾选写在 `state/nodes.json`，折叠后经
+> 状态：**已全部落地（v1.1）**——勾选写在 `state/nodes.json`，折叠后经
 > `--source-roots @state/run-roots.txt` 交给 `share-copy.py`，跳过经 `--exclude-nodes` 传递；
 > 范围外的旧副本由 `share-copy.py prune` 显式清理。
 > 关联：`docs/design-console.md`（控制台方案）；本文只讨论**同步范围**这一件事

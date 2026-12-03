@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [1.0.0] - 2026-12-03
+## [1.1.0] - 2026-12-03
 
 首个可用版本：命令行 + 本地控制台都能跑完整流程，133 条回归断言全绿。
 
