@@ -779,3 +779,10 @@ label.radio:has(input:checked) { border-color: var(--accent); background: var(--
   .runs-head, .runs-row { grid-template-columns: 88px 110px 96px 96px minmax(0, 1fr); }
   .runs-head .c-dur, .runs-row .c-dur { display: none; }
 }
+
+/* 清理预览的清单 */
+.prune-list {
+  margin: 8px 0; padding-left: 18px; max-height: 30vh; overflow-y: auto;
+  font-size: 12.5px; color: var(--text-2);
+}
+.prune-list li { margin-bottom: 3px; overflow-wrap: anywhere; }

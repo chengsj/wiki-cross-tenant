@@ -1324,6 +1324,115 @@ def _clear_failure(m, node_token):
 
 
 # ---------------------------------------------------------------------------
+# prune（清理范围外的副本）
+# ---------------------------------------------------------------------------
+
+def _scope_tokens(m, roots):
+    """当前范围内、且在 mapping 里的节点集合（用 mapping 的父子关系算，不扫源端）。
+
+    roots 为空 = 整库 → 全部算范围内，于是没有可清理的东西。
+    """
+    if not roots:
+        return set(m.get("node_mapping") or {})
+    kids = {}
+    for nt, p in (m.get("parents") or {}).items():
+        kids.setdefault(p, []).append(nt)
+    out, stack = set(), list(roots)
+    while stack:
+        t = stack.pop()
+        if t in out:
+            continue
+        out.add(t)
+        stack.extend(kids.get(t, []))
+    return out
+
+
+def cmd_prune(args):
+    """把「已经迁过、但当前范围外」的副本移进 _迁移回收站。
+
+    与 run 的关系：run 只处理范围内的节点，范围外的一律不动（这是安全默认）。
+    所以用户改变了同步范围之后，目标端会留下一批不再维护的旧副本 ——
+    这个命令就是显式清理它们：**不带 --yes 一律不动目标端**，只列清单。
+    """
+    m = load_mapping()
+    mapping = m.get("node_mapping") or {}
+    if not mapping:
+        log("mapping 为空：还没有迁过任何节点，无需清理")
+        return _prune_json({"outside": 0, "top": [], "roots": [],
+                            "dry_run": True, "trashed": 0}) if args.json else 0
+
+    try:
+        roots = resolve_roots(args)
+    except LarkCliError as e:
+        log(f"ERROR: 解析起点失败: {e}")
+        return 2
+
+    in_scope = _scope_tokens(m, roots)
+    outside = [nt for nt in mapping if nt not in in_scope]
+    outside_set = set(outside)
+    top = [nt for nt in outside if (m.get("parents") or {}).get(nt) not in outside_set]
+
+    titles = m.get("titles") or {}
+    log(f"范围: {'整库（全部保留）' if not roots else str(len(roots)) + ' 个起点'}"
+        f"；mapping {len(mapping)} 个节点，范围内 {len(in_scope)}，范围外 {len(outside)}"
+        f"（顶层 {len(top)}）")
+    for nt in top:
+        log(f"  待清理: {short(titles.get(nt) or '?', 40)} → {mapping.get(nt)}")
+    if outside:
+        log(f"  共 {len(outside)} 个节点会被移进目标端的 _迁移回收站（含子孙），"
+            f"可手动恢复")
+
+    # 预览清单：后面无论「只预览」还是「真动手」都回这一份（dry_run 会改）
+    payload = {
+        "outside": len(outside), "top": [
+            {"node_token": nt, "title": titles.get(nt) or "",
+             "dst_node_token": mapping.get(nt) or ""} for nt in top
+        ], "roots": roots, "dry_run": True, "trashed": 0,
+    }
+
+    if not outside:
+        log("没有范围外的副本，无需清理")
+        return _prune_json(payload) if args.json else 0
+    if args.dry_run:
+        log("（dry-run：什么都没做；去掉 --dry-run 并加 --yes 才会真的移进回收站）")
+        return _prune_json(payload) if args.json else 0
+    if not args.yes:
+        log("ERROR: 这是把目标端文档移进回收站的操作，必须加 --yes 确认（先跑一次 --dry-run 看清楚）")
+        # 这里必须回非零：只给 --json 不给 --yes 时静默返回 0 会让调用方
+        # 以为「已经清理完了」，而实际上一个都没动
+        return _prune_json(payload, ok=False,
+                           error="需要 --yes 确认") if args.json else 2
+
+    target_root = (m.get("meta") or {}).get("target_root_node") or ""
+    trash_token = _get_or_create_trash(
+        args.target_space, target_root, args.target_profile)
+    if not trash_token:
+        log("ERROR: 无法创建/找到回收站节点，中止")
+        return _prune_json(payload, ok=False,
+                           error="无法创建/找到回收站节点") if args.json else 1
+
+    trashed = _do_trash_nodes(top, outside_set, m, args.target_space,
+                              trash_token, args.target_profile)
+    save_mapping(m)
+    log(f"已回收 {trashed} 个顶层节点（共 {len(outside)} 个含子孙）")
+    payload.update(dry_run=False, trashed=trashed)
+    return _prune_json(payload) if args.json else 0
+
+
+def _prune_json(payload, ok=True, error=""):
+    """打印一行机器可读结果（控制台按前缀截取，不看其它输出）。
+
+    ok=False 时仍然打印完整清单：调用方拿得到「为什么没做」也拿得到清单，
+    不用为了看清单再跑一次。
+    """
+    payload["ok"] = bool(ok)
+    if error:
+        payload["error"] = error
+    print("PRUNE_JSON " + json.dumps(payload, ensure_ascii=False), flush=True)
+    return 0 if ok else 2
+
+
+# ---------------------------------------------------------------------------
 # cleanup（移除残留协作者）
 # ---------------------------------------------------------------------------
 
@@ -1379,7 +1488,9 @@ def cmd_status(args):
 # main
 # ---------------------------------------------------------------------------
 
-def main():
+def build_parser():
+    """命令行契约单独抽出来 —— 测试要断言「某个子命令没有哪个参数」，
+    不然只能靠拼 argv 去试，试不出「不该存在」这件事。"""
     ap = argparse.ArgumentParser(description="wiki cross-tenant copy")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -1413,12 +1524,28 @@ def main():
     p.add_argument("--allow-mass-delete", action="store_true",
                    help="确认源端真的批量删除了节点，跳过消失节点比例护栏")
 
+    p = sub.add_parser("prune", help="把当前范围外的已迁副本移进 _迁移回收站")
+    p.add_argument("--source-profile", required=True)
+    p.add_argument("--target-profile", required=True)
+    p.add_argument("--source-space", required=True)
+    p.add_argument("--target-space", required=True)
+    p.add_argument("--source-roots", action="append", default=None, metavar="LIST",
+                   help="当前范围：a,b,c 或 @file；空=整库（此时没有范围外的东西）")
+    p.add_argument("--dry-run", action="store_true", help="只列清单，不动目标端")
+    p.add_argument("--yes", action="store_true",
+                   help="确认执行（真正移进回收站）；与 --dry-run 互斥，都没给则报错退出")
+    p.add_argument("--json", action="store_true", help="额外打印一行机器可读的 PRUNE_JSON")
+
     p = sub.add_parser("cleanup", help="移除残留的协作者（迁移中断后清理用）")
     p.add_argument("--source-profile", default="")
 
     p = sub.add_parser("status", help="打印 mapping 概览")
+    return ap
 
-    args = ap.parse_args()
+
+def main(argv=None):
+    ap = build_parser()
+    args = ap.parse_args(argv)
     if not args.cmd:
         ap.print_help()
         return 1
@@ -1428,9 +1555,16 @@ def main():
         log("ERROR: --source-root 与 --source-roots 不能同时使用，请只保留一个")
         return 2
 
+    # prune 的两个开关一个说「别动」一个说「动」——同时给说明调用方拼错了，
+    # 静默按 --dry-run 处理会让人以为已经清理过
+    if getattr(args, "dry_run", False) and getattr(args, "yes", False):
+        log("ERROR: --dry-run 与 --yes 互相矛盾，请只保留一个")
+        return 2
+
     return {
         "scan": cmd_scan,
         "run": cmd_run,
+        "prune": cmd_prune,
         "cleanup": cmd_cleanup,
         "status": cmd_status,
     }[args.cmd](args)

@@ -98,6 +98,7 @@ class Job:
         self.demo = bool(demo)
         self.scope = scope or ""           # selected | all（空 = 测试或演示）
         self.roots = []                    # 本次真正传给脚本的起点（审计用）
+        self.state_dir = ""                # 非空时用 WIKI_STATE_DIR 指过去（仅演示）
         self.status = "running"            # running | succeeded | failed | stopped
         self.started_at = time.time()
         self.ended_at = 0.0
@@ -110,6 +111,7 @@ class Job:
         self._lines = []
         self._fh = None
         self._stop_flag = False
+        self._finishing = False            # 收尾中（摘要还没落盘，alive() 仍算活着）
         self.progress = {"done": 0, "total": 0}
         self.counts = {"ok": 0, "failed": 0, "skipped": 0, "deleted": 0, "changed": 0}
         os.makedirs(RUN_DIR, exist_ok=True)
@@ -179,23 +181,40 @@ class Job:
             self._fh = None
 
     def finish(self, status, exit_code=None, error=""):
+        """收尾：**先落摘要，再改内存状态**。
+
+        alive() 只认 status，所以顺序反过来的话存在一个窗口：
+        界面看到「跑完了」立刻打开日志，读到的却是还没写盘的旧摘要（status 为空）。
+        这个竞态在测试里偶发（十次里撞一次），线上就是「刚跑完点历史页是空白」。
+        """
         with self._lock:
-            if self.status != "running":
+            if self.status != "running" or self._finishing:
                 return
+            self._finishing = True
+        self.close_log()
+        ended = time.time()
+        self._write_summary(status=status, ended=ended,
+                            exit_code=exit_code, error=error)
+        with self._lock:
             self.status = status
-            self.ended_at = time.time()
+            self.ended_at = ended
             self.exit_code = exit_code
             self.error = error
-        self.close_log()
-        self._write_summary()
 
-    def _write_summary(self):
-        """落一份摘要，给「运行日志」页面（P4）和事后排查用。"""
+    def _write_summary(self, status=None, ended=None, exit_code=None, error=""):
+        """落一份摘要，给「运行日志」页面（P4）和事后排查用。
+
+        带参数时用参数（finish 里还没改内存状态就这样写），不带参数用当前状态。
+        """
+        status = self.status if status is None else status
+        ended = self.ended_at if ended is None else ended
+        exit_code = self.exit_code if exit_code is None else exit_code
+        error = self.error if error is None else error
         try:
             with open(os.path.join(RUN_DIR, self.id + ".json"), "w", encoding="utf-8") as f:
                 json.dump({
                     "run_id": self.id,
-                    "status": self.status,
+                    "status": status,
                     "demo": self.demo,
                     "scope": self.scope,
                     "roots": self.roots,
@@ -204,11 +223,11 @@ class Job:
                     "started_at": datetime.fromtimestamp(self.started_at).isoformat(timespec="seconds"),
                     # 秒级 ISO 在同一秒内启动两次时无法定序（列表排序会跳），留一份毫秒
                     "started_ms": int(self.started_at * 1000),
-                    "ended_at": (datetime.fromtimestamp(self.ended_at).isoformat(timespec="seconds")
-                                 if self.ended_at else ""),
-                    "elapsed_sec": int((self.ended_at or time.time()) - self.started_at),
-                    "exit_code": self.exit_code,
-                    "error": self.error,
+                    "ended_at": (datetime.fromtimestamp(ended).isoformat(timespec="seconds")
+                                 if ended else ""),
+                    "elapsed_sec": int((ended or time.time()) - self.started_at),
+                    "exit_code": exit_code,
+                    "error": error,
                     "counts": self.counts,
                     "log_path": self.log_path,
                 }, f, ensure_ascii=False, indent=2)
@@ -289,6 +308,9 @@ def _real_start(job):
     env["PYTHONUNBUFFERED"] = "1"               # 否则管道里是块缓冲，日志会一批批地来
     env["PYTHONIOENCODING"] = "utf-8"           # Windows 默认 GBK，中文会乱码
     env.setdefault("LARK_NO_TELEMETRY", "1")
+    if job.state_dir:
+        # 只有演示模式会设：让它读/写构造数据，别碰真实账本
+        env["WIKI_STATE_DIR"] = job.state_dir
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = 0x08000000     # CREATE_NO_WINDOW，别弹黑框
@@ -629,6 +651,140 @@ def build_argv(ready, scope="selected"):
         argv += ["--exclude-nodes", "@" + _write_roots_file(
             excluded, EXCL_FILE, EXCL_REL, header="本次排除（页面「跳过」的节点）")]
     return argv
+
+
+# ---------------------------------------------------------------------------
+# 清理范围外副本（prune）
+# ---------------------------------------------------------------------------
+
+def _prune_argv(ready, dry_run=True):
+    src, tgt = ready["source"], ready["target"]
+    argv = [sys.executable, SCRIPT, "prune",
+            "--source-profile", src["profile"],
+            "--target-profile", tgt["profile"],
+            "--source-space", src["space_id"],
+            "--target-space", tgt["space_id"]]
+    # prune 不构造任何 URL，用不到 domain，所以不传（子命令也没有这两个参数）
+    roots = (ready.get("scope") or {}).get("roots") or []
+    if roots:
+        argv += ["--source-roots", "@" + _write_roots_file(roots)]
+    argv.append("--dry-run" if dry_run else "--yes")
+    argv.append("--json")
+    return argv
+
+
+def prune_preview(state_dir=""):
+    """跑一次 --dry-run，拿「范围外有多少、都是哪些」。
+
+    同步执行（不带网络请求，只看 mapping），所以不用任务队列；
+    真清理才走 Job，让日志和进度跟普通运行一样能看。
+    """
+    ready = readiness(demo=bool(state_dir))
+    if not ready["ok"]:
+        return None, "；".join(ready["problems"]) or "前置检查未通过"
+    argv = _prune_argv(ready, dry_run=True)
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    if state_dir:
+        env["WIKI_STATE_DIR"] = state_dir
+    try:
+        proc = subprocess.run(
+            argv, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
+    except subprocess.TimeoutExpired:
+        return None, "读取 mapping 超时（120 秒），是不是文件太大了"
+    except OSError as e:
+        return None, f"无法启动 share-copy.py：{e}"
+
+    payload = None
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("PRUNE_JSON "):
+            try:
+                payload = json.loads(line[len("PRUNE_JSON "):])
+            except json.JSONDecodeError:
+                payload = None
+    if payload is None:
+        tail = (proc.stdout or proc.stderr or "").strip().splitlines()[-3:]
+        return None, "预览失败：" + " / ".join(tail)[:300]
+    payload["cmd"] = _display(argv)
+    return payload, ""
+
+
+def start_prune(state_dir=""):
+    """真正清理：当成一个普通任务跑，日志进历史。
+
+    演示模式不拉起子进程：prune 会真的去调飞书接口建回收站、移节点，
+    对着构造数据跑没有意义，还会在演示现场报一堆权限错误。
+    """
+    global _CURRENT
+    with _START_LOCK:
+        if _CURRENT and _CURRENT.alive():
+            return None, "已有一次同步在跑，等它结束或先点「中止」"
+        if state_dir:
+            data, err = prune_preview(state_dir=state_dir)
+            if err:
+                return None, err
+            job = Job([], title="清理范围外副本（演示）", demo=True, scope="prune")
+            job.state_dir = state_dir
+            _CURRENT = job
+            return _demo_prune(job, data), ""
+        ready = readiness()
+        if not ready["ok"]:
+            return None, "；".join(ready["problems"]) or "前置检查未通过"
+        argv = _prune_argv(ready, dry_run=False)
+        job = Job(argv, title="清理范围外副本", scope="prune")
+        _CURRENT = job
+        return _real_start(job), ""
+
+
+def _demo_prune(job, data):
+    """演示版清理：把预览清单一条条打出来，最后声明什么都没动。"""
+    top = data.get("top") or []
+    outside = data.get("outside") or 0
+
+    def worker():
+        try:
+            job.open_log()
+            job.emit(f"$ {data.get('cmd') or '（演示）share-copy.py prune'}", "sys")
+            job.emit("=== 本次为演示运行：不会移动作何文档 ===", "sys")
+            time.sleep(0.3)
+            job.emit(f"范围外 {outside} 个节点（顶层 {len(top)} 个）")
+            for i, t in enumerate(top, 1):
+                if job._stop_flag:
+                    break
+                time.sleep(0.15)
+                job.emit(f"  回收: {t.get('title') or '(无标题)'} → _迁移回收站")
+                job.counts["deleted"] = i
+                job.progress = {"done": i, "total": max(1, len(top))}
+            if job._stop_flag:
+                job.emit("--- 已按请求中止", "sys")
+                job.finish("stopped", 0)
+                return
+            job.emit(f"已回收 {len(top)} 个顶层节点（共 {outside} 个含子孙）")
+            job.emit("--- 演示运行结束：目标端未做任何改动", "sys")
+            job.finish("succeeded", 0)
+        except Exception as e:                    # noqa: BLE001
+            job.finish("failed", None, error=f"{type(e).__name__}: {e}")
+        finally:
+            job.close_log()
+
+    threading.Thread(target=worker, name=f"prune-demo-{job.id}", daemon=True).start()
+    return job
+
+
+def _display(argv):
+    """把 argv 里的 python / 脚本路径换成可读写法（与 command_line 一致）。"""
+    parts = []
+    for a in argv:
+        if a == sys.executable:
+            parts.append("python")
+        elif a == SCRIPT:
+            parts.append("share-copy.py")
+        elif a and " " in a:
+            parts.append('"' + a + '"')
+        else:
+            parts.append(a)
+    return " ".join(parts)
 
 
 # ---------------------------------------------------------------------------

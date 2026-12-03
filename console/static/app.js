@@ -672,6 +672,8 @@
     if (run.job && run.job.status === 'running') {
       h += '<button class="btn primary" data-action="switch-view" data-view="run">同步进行中…</button>';
     } else {
+      h += '<button class="btn sm ghost" data-action="prune-ask"'
+         + ' title="把已迁过、但现在不在范围内的副本移进目标端的 _迁移回收站">清理范围外…</button>';
       h += '<button class="btn primary" data-action="tree-start"'
          + ' title="' + (sel ? '只同步勾中的范围（' + sel + ' 项）'
                              : '勾选为空：接下来只能整库同步') + '">'
@@ -1112,6 +1114,52 @@
     }).catch(function (e) { toast('中止失败：' + e.message, 'err'); });
   }
 
+  function askPrune() {
+    openModal('清理范围外副本',
+      '<p class="muted">正在检查…</p>',
+      '<button class="btn ghost" data-action="close-modal">关闭</button>');
+    api('/api/tree/prune/preview').then(function (p) {
+      var top = p.top || [];
+      if (!p.outside) {
+        openModal('清理范围外副本',
+          '<p>没有需要清理的副本：已迁过的节点都在当前范围内。</p>'
+          + '<p class="hint">只有「改小了同步范围」之后才会有范围外的旧副本 —— '
+          + '它们不会自动消失，需要在这里显式清理。</p>',
+          '<button class="btn ghost" data-action="close-modal">关闭</button>');
+        return;
+      }
+      var list = top.slice(0, 40).map(function (t) {
+        return '<li>' + esc(t.title || '(无标题)') + '</li>';
+      }).join('');
+      var body = '<p>目标端有 <b>' + p.outside + '</b> 个已迁节点不在当前范围内'
+        + '（顶层 <b>' + top.length + '</b> 个），会被移进目标端的 '
+        + '<code>_迁移回收站</code>，可以手动恢复。</p>'
+        + '<ul class="prune-list">' + list + '</ul>'
+        + (top.length > 40 ? '<p class="hint">…… 还有 ' + (top.length - 40) + ' 个未列出</p>' : '')
+        + '<p class="hint">只动目标端副本，源端文档一个字节都不碰；'
+        + 'mapping 里对应的记录会一起清掉，所以下次重新勾选会重新复制一份。</p>'
+        + '<p class="hint mono run-cmd">' + esc(p.cmd || '') + '</p>';
+      openModal('清理范围外副本？', body,
+        '<button class="btn ghost" data-action="close-modal">取消</button>'
+        + '<button class="btn danger" data-action="prune-do">移进回收站</button>');
+    }).catch(function (e) {
+      openModal('清理范围外副本',
+        '<p class="err">检查失败：' + esc(e.message) + '</p>',
+        '<button class="btn ghost" data-action="close-modal">关闭</button>');
+    });
+  }
+
+  function doPrune() {
+    closeModal();
+    api('/api/tree/prune', { method: 'POST' }).then(function (p) {
+      closeLogAndReset(p);
+      switchView('run');
+      toast('已开始清理，进度看运行页', 'ok');
+    }).catch(function (e) {
+      toast('无法开始清理：' + e.message, 'err');
+    });
+  }
+
   function findNode(token, list) {
     list = list || ((tree.payload && tree.payload.tree) || []);
     for (var i = 0; i < list.length; i++) {
@@ -1357,6 +1405,8 @@
 
     if (action === 'tree-skip') { skipNode(btn.dataset.token); return; }
     if (action === 'tree-retry') { askRetry(btn.dataset.token); return; }
+    if (action === 'prune-ask') { askPrune(); return; }
+    if (action === 'prune-do') { doPrune(); return; }
     if (action === 'run-retry') { doRetry(btn.dataset.token); return; }
     if (action === 'tree-refresh') { refreshTree(btn); return; }
     if (action === 'tree-expand') { expandAll(false); return; }

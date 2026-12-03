@@ -353,6 +353,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if path == "/api/tree/refresh" and method == "POST":
             self._tree_refresh()
             return
+        if path == "/api/tree/prune/preview" and method in ("GET", "HEAD"):
+            self._tree_prune_preview()
+            return
+        if path == "/api/tree/prune" and method == "POST":
+            self._tree_prune()
+            return
 
         if path == "/api/run" and method in ("GET", "HEAD"):
             self._run_state(query)
@@ -588,6 +594,47 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         audit(f"POST /api/tree/refresh nodes={len(data.get('nodes') or {})}")
         self._json(200, self._tree_payload(data, {}))
 
+    # ---- 清理范围外副本 ----
+
+    def _state_dir_problem(self):
+        """share-copy.py 只写 ROOT/state；事实目录另指时两边不是同一份账本。"""
+        if self._demo:
+            return ""
+        default_state = os.path.join(ROOT, "state")
+        if os.path.abspath(store.STATE_DIR) != os.path.abspath(default_state):
+            return (f"当前事实目录是 {store.STATE_DIR}，但 share-copy.py 只会写 "
+                    f"{default_state} —— 页面看到的状态与运行结果不是同一份账本，"
+                    f"先统一目录再用界面操作")
+        return ""
+
+    def _tree_prune_preview(self):
+        problem = self._state_dir_problem()
+        if problem:
+            self._err(400, problem)
+            return
+        data, err = runner.prune_preview(
+            state_dir=store.STATE_DIR if self._demo else "")
+        audit(f"GET /api/tree/prune/preview outside={(data or {}).get('outside', '-')} {err}")
+        if err:
+            self._err(400, err)
+            return
+        self._json(200, {"ok": True, **data})
+
+    def _tree_prune(self):
+        problem = self._state_dir_problem()
+        if problem:
+            self._err(400, problem)
+            return
+        audit("POST /api/tree/prune")
+        job, err = runner.start_prune(
+            state_dir=store.STATE_DIR if self._demo else "")
+        if err:
+            self._err(409 if "在跑" in err else 400, err)
+            return
+        snap = job.snapshot()
+        audit(f"prune started id={snap['id']}")
+        self._json(200, {"ok": True, "job": snap, "lines": [], "next": 0, "first": 0})
+
     # ---- 同步执行（页面 3） ----
 
     @property
@@ -611,11 +658,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             problems.append("已有一次同步在跑")
         # share-copy.py 只会写 ROOT/state：事实目录另指时，页面显示的账本与真正被写的
         # 账本不是同一份，跑出来的状态会自相矛盾。这种「看着对、其实错」必须先拦住。
-        default_state = os.path.join(ROOT, "state")
-        if not self._demo and os.path.abspath(store.STATE_DIR) != os.path.abspath(default_state):
-            problems.append(
-                f"当前事实目录是 {store.STATE_DIR}，但 share-copy.py 只会写 {default_state} —— "
-                f"页面看到的状态与运行结果不是同一份账本，先统一目录再用界面跑")
+        problem = self._state_dir_problem()
+        if problem:
+            problems.append(problem)
         # 注意：信封的 ok 表示「这次请求成功」，能不能开跑用 can_run ——
         # 两者共用 ok 会让前端的统一错误处理把「还不能开始」当成请求失败。
         self._json(200, {

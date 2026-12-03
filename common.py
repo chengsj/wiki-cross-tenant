@@ -13,7 +13,9 @@ import time
 from datetime import datetime
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-STATE_DIR = os.path.join(ROOT, "state")
+# 默认就是 <项目>/state。WIKI_STATE_DIR 只给控制台的演示模式用：
+# 它要读一份构造数据来预览「清理范围外」的清单，绝不能碰到真实账本。
+STATE_DIR = os.environ.get("WIKI_STATE_DIR") or os.path.join(ROOT, "state")
 MAPPING_PATH = os.path.join(STATE_DIR, "mapping.json")
 REPORT_HTML_PATH = os.path.join(STATE_DIR, "report.html")
 

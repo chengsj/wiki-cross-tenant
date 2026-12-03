@@ -7,7 +7,10 @@
 换 --source-root 重跑时，旧实现把「本轮没扫到」当成「源端已删除」，
 会把上一轮迁好的副本整批移进回收站并清空 mapping。
 """
+import contextlib
 import importlib.util
+import io
+import json
 import os
 import sys
 import tempfile
@@ -449,6 +452,151 @@ def test_excluded_not_deleted():
     assert deleted == [], f"B 被误判为删除：{deleted}"
     assert "B" in out_of_scope, out_of_scope
     return "排除节点归入范围外，deleted 为空"
+
+
+# ---------------------------------------------------------------------------
+# prune（清理范围外副本）
+#
+# 这是唯一会「删东西」的命令，但目标端的文档不是真删，是移进 _迁移回收站。
+# 所以测试重点不在搬得对不对，而在「不该动的时候一个都别动」。
+# ---------------------------------------------------------------------------
+
+_ORIG_PRUNE = {}
+
+
+def prune_args(*flags):
+    """从真实 parser 造参数 —— 顺带固定「prune 没有 domain 参数」这件事。"""
+    return sc.build_parser().parse_args(
+        ["prune", "--source-profile", "src", "--target-profile", "tgt",
+         "--source-space", "S1", "--target-space", "T1", *flags])
+
+
+def prune_fixture():
+    """mapping：D/A/B/B1 在范围内，X（含子 Y）在范围外；回收动作只记录不执行。"""
+    m = _empty_mapping()
+    m["node_mapping"] = {"D": "dstD", "A": "dstA", "B": "dstB", "B1": "dstB1",
+                         "X": "dstX", "Y": "dstY"}
+    m["parents"] = {"D": "", "A": "D", "B": "D", "B1": "B", "X": "", "Y": "X"}
+    m["titles"] = {t: "t-" + t for t in m["node_mapping"]}
+    m["meta"]["target_root_node"] = "root"
+
+    calls = {"trash": None, "saved": 0}
+    for name in ("load_mapping", "save_mapping",
+                 "_get_or_create_trash", "_do_trash_nodes"):
+        _ORIG_PRUNE.setdefault(name, getattr(sc, name))
+
+    sc.load_mapping = lambda *a, **k: m
+    sc.save_mapping = lambda *a, **k: calls.__setitem__("saved", calls["saved"] + 1)
+    sc._get_or_create_trash = lambda *a, **k: "trash-1"
+
+    def fake_trash(top, outside, mm, space, trash_token, profile):
+        calls["trash"] = (list(top), set(outside))
+        return len(top)
+
+    sc._do_trash_nodes = fake_trash
+    return m, calls
+
+
+def prune_restore():
+    for name, fn in _ORIG_PRUNE.items():
+        setattr(sc, name, fn)
+
+
+def run_prune(args):
+    """跑 cmd_prune，吃掉日志，捞出 PRUNE_JSON。"""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = sc.cmd_prune(args)
+    payload = None
+    for line in buf.getvalue().splitlines():
+        if line.startswith("PRUNE_JSON "):
+            payload = json.loads(line[len("PRUNE_JSON "):])
+    return code, payload, buf.getvalue()
+
+
+@check("prune：范围 = 起点及其子孙；起点为空表示整库（于是没有可清理的）")
+def test_prune_scope_tokens():
+    m, _ = prune_fixture()
+    try:
+        assert sc._scope_tokens(m, []) == set(m["node_mapping"])
+        assert sc._scope_tokens(m, ["D"]) == {"D", "A", "B", "B1"}
+        assert sc._scope_tokens(m, ["B"]) == {"B", "B1"}
+        return "整库全保留；以 D 为起点 → 4 个在范围内"
+    finally:
+        prune_restore()
+
+
+@check("★ prune 默认只预览：不建回收站、不搬节点、不写 mapping")
+def test_prune_dry_run_changes_nothing():
+    m, calls = prune_fixture()
+    try:
+        before = json.dumps(m, sort_keys=True, ensure_ascii=False)
+        code, payload, _ = run_prune(prune_args("--source-roots", "D", "--dry-run", "--json"))
+        assert code == 0, code
+        assert calls["trash"] is None, "dry-run 竟然去动了目标端"
+        assert calls["saved"] == 0, "dry-run 不该写 mapping"
+        assert json.dumps(m, sort_keys=True, ensure_ascii=False) == before
+        assert payload["outside"] == 2 and payload["dry_run"] is True, payload
+        return "清单 2 个、顶层 1 个，目标端零改动"
+    finally:
+        prune_restore()
+
+
+@check("★ 没给 --yes 一律不动，退出码非零（不给 --json 也一样）")
+def test_prune_refuses_without_yes():
+    m, calls = prune_fixture()
+    try:
+        code, payload, _ = run_prune(prune_args("--source-roots", "D"))
+        assert code == 2, code
+        assert calls["trash"] is None, "没确认就动目标端了"
+        assert calls["saved"] == 0
+        # 加了 --json 也必须非零，否则调用方会以为「已经清完了」
+        code2, payload2, _ = run_prune(prune_args("--source-roots", "D", "--json"))
+        assert code2 == 2, code2
+        assert payload2["ok"] is False and payload2["error"], payload2
+        assert payload2["outside"] == 2, "拒绝时也该把清单带回去"
+        # --dry-run 与 --yes 同时给是拼错了，命令行层直接拦
+        with contextlib.redirect_stdout(io.StringIO()) as quiet:
+            code_cli = sc.main(["prune", "--source-profile", "s", "--target-profile", "t",
+                                "--source-space", "S", "--target-space", "T",
+                                "--dry-run", "--yes"])
+        assert code_cli == 2, code_cli
+        assert "矛盾" in quiet.getvalue(), quiet.getvalue()
+        return "无 --yes / --json 无 --yes / 两个开关并存，三条都拦住"
+    finally:
+        prune_restore()
+
+
+@check("--yes 才动手，且只回搬顶层（子孙跟着顶层走，不重复搬）")
+def test_prune_yes_trashes_top_only():
+    m, calls = prune_fixture()
+    try:
+        code, payload, _ = run_prune(prune_args("--source-roots", "D", "--yes", "--json"))
+        assert code == 0, code
+        assert calls["trash"] is not None, "--yes 却没动手"
+        top, outside = calls["trash"]
+        assert top == ["X"], top
+        assert outside == {"X", "Y"}, outside
+        assert calls["saved"] == 1, "搬完要落盘（mapping 里记着新位置）"
+        assert payload["dry_run"] is False and payload["trashed"] == 1, payload
+        assert [t["node_token"] for t in payload["top"]] == ["X"], payload["top"]
+        return "回收 1 个顶层（含子节点共 2 个）"
+    finally:
+        prune_restore()
+
+
+@check("整库范围下没有范围外的东西（不会因为忘传起点就清空目标端）")
+def test_prune_whole_library_noop():
+    m, calls = prune_fixture()
+    try:
+        code, payload, out = run_prune(prune_args("--yes", "--json"))
+        assert code == 0, code
+        assert calls["trash"] is None, "整库范围竟然回收了东西"
+        assert payload["outside"] == 0 and payload["trashed"] == 0, payload
+        assert "无需清理" in out
+        return "outside=0，什么都没搬"
+    finally:
+        prune_restore()
 
 
 # ---------------------------------------------------------------------------

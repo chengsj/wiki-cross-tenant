@@ -54,6 +54,11 @@ def setup_isolation():
     os.makedirs(runner.RUN_DIR, exist_ok=True)
     runner.ROOTS_FILE = os.path.join(_TMP, "state", "run-roots.txt")
     runner.EXCL_FILE = os.path.join(_TMP, "state", "run-excludes.txt")
+    # `@清单` 在子进程里按 ROOT 解析（prune 会真的拉子进程去读）
+    # 测试把清单挪到了临时目录，所以这里用绝对路径，免得子进程去读真实的
+    # state/run-roots.txt —— 那里面是上一轮真实运行的残留，会让断言随环境飘
+    runner.ROOTS_REL = runner.ROOTS_FILE
+    runner.EXCL_REL = runner.EXCL_FILE
     server.LOG_DIR = os.path.join(d, "logs")
     runner._CURRENT = None
 
@@ -769,6 +774,136 @@ def test_http_runs():
     code, e = http("GET", "/api/runs/..%2F..%2Fetc%2Fpasswd", token=tok)
     assert code == 404, (code, e)
     return f"列表 {len(p['runs'])} 条；穿越路径 404"
+
+
+# ---------------------------------------------------------------------------
+# 5. 清理范围外副本（prune）
+# ---------------------------------------------------------------------------
+
+@check("★ finish 先落摘要再改状态（否则「刚跑完打开历史」读到空摘要）")
+def test_finish_writes_summary_before_status():
+    job = runner.Job([], title="收尾顺序")
+    seen = {}
+    orig = job._write_summary
+
+    def spy(**kw):
+        seen["status_in_memory"] = job.status
+        return orig(**kw)
+
+    job._write_summary = spy
+    job.finish("succeeded", 0)
+    assert seen.get("status_in_memory") == "running", "状态先变了，竞态窗口又回来了"
+    assert job.status == "succeeded", job.status
+    with open(os.path.join(runner.RUN_DIR, job.id + ".json"), encoding="utf-8") as f:
+        data = json.load(f)
+    assert data["status"] == "succeeded" and data["exit_code"] == 0, data
+    # 重复 finish 不该覆盖第一次的结果（stop 与 worker 同时收尾时会撞上）
+    job.finish("failed", 1, error="later")
+    assert job.status == "succeeded", job.status
+    return "摘要先写盘；重复收尾被忽略"
+
+@check("prune：argv 只带账号与起点，--dry-run / --yes 二选一，且不传 domain")
+def test_prune_argv():
+    ready = {"source": acc("src", "source", "S1"),
+             "target": acc("tgt", "target", "T1"),
+             "scope": {"roots": ["D", "A"]}}
+    prev = runner._prune_argv(ready, dry_run=True)
+    assert "prune" in prev, prev
+    assert "--dry-run" in prev and "--yes" not in prev, prev
+    # prune 不构造任何 URL，子命令也没有这些参数，传了会直接 argparse 报错
+    for bad in ("--source-domain", "--target-domain", "--target-member-id"):
+        assert bad not in prev, f"{bad} 不该出现在 prune 的 argv 里"
+    assert prev[prev.index("--source-roots") + 1] == "@" + runner.ROOTS_REL, prev
+    with open(runner.ROOTS_FILE, encoding="utf-8") as f:
+        lines = [x.strip() for x in f if x.strip() and not x.startswith("#")]
+    assert lines == ["D", "A"], lines
+
+    real = runner._prune_argv(ready, dry_run=False)
+    assert "--yes" in real and "--dry-run" not in real, real
+
+    # 整库范围（scope.roots 为空）时不带起点：此时没有范围外的东西，等于空操作
+    noroots = runner._prune_argv({"source": ready["source"], "target": ready["target"],
+                                  "scope": {"roots": []}}, dry_run=True)
+    assert "--source-roots" not in noroots, noroots
+    return "预览/执行只差一个开关；起点走 @清单文件"
+
+
+@check("接口层：prune 预览在演示数据上能出清单（真的拉子进程跑 --dry-run）")
+def test_http_prune_preview():
+    reset()
+    use_demo_state()
+    try:
+        tok = _SRV.get("token") or http("GET", "/api/run")[1].get("token")
+        code, _ = http("GET", "/api/tree/prune/preview")
+        assert code == 401, code
+        code, p = http("GET", "/api/tree/prune/preview", token=tok)
+        assert code == 200 and p["ok"], (code, p)
+        assert p["dry_run"] is True, p
+        assert isinstance(p["top"], list) and isinstance(p["outside"], int), p
+        assert p["outside"] >= len(p["top"]), p
+        assert sys.executable not in (p.get("cmd") or ""), "命令行是给人看的，不该带解释器全路径"
+        return f"范围外 {p['outside']} 个（顶层 {len(p['top'])} 个）"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
+@check("接口层：prune 真清理走任务队列，跑完进运行历史（演示模式不动目标端）")
+def test_http_prune_run():
+    reset()
+    use_demo_state()
+    try:
+        tok = _SRV.get("token") or http("GET", "/api/run")[1].get("token")
+        code, p = http("POST", "/api/tree/prune", token=tok)
+        assert code == 200 and "job" in p, (code, p)
+        assert p["job"]["scope"] == "prune", p
+        job_id = p["job"]["id"]
+
+        t0 = time.time()
+        while time.time() - t0 < 30:
+            j = runner.current()
+            if not j or not j.alive():
+                break
+            time.sleep(0.1)
+        code, r = http("GET", f"/api/runs/{job_id}", token=tok)
+        assert code == 200, (code, r)
+        assert r["run"]["status"] == "succeeded", r["run"]
+        text = r["lines"] if isinstance(r.get("lines"), str) else json.dumps(r, ensure_ascii=False)
+        assert "未做任何改动" in text or "_迁移回收站" in text, text[-300:]
+
+        code, r2 = http("GET", "/api/runs?limit=5", token=tok)
+        assert any(x["id"] == job_id for x in r2["runs"]), "清理没进运行历史"
+        return f"{job_id} 跑完 succeeded，已在历史里"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
+@check("接口层：prune 也受「事实目录必须是 state/」守卫（非演示服务）")
+def test_http_prune_state_dir_guard():
+    reset()
+    httpd = server.make_server("127.0.0.1", 0, demo=False)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    port, tok = httpd.server_address[1], httpd.token
+    old = store.STATE_DIR
+    store.set_state_dir(os.path.join(_TMP, "elsewhere"))
+    results = {}
+    try:
+        for method, path in (("GET", "/api/tree/prune/preview"),
+                             ("POST", "/api/tree/prune")):
+            conn = httpclient.HTTPConnection("127.0.0.1", port, timeout=15)
+            conn.request(method, path, body=b"{}" if method == "POST" else None,
+                         headers={"X-Console-Token": tok,
+                                  "Content-Type": "application/json"})
+            resp = conn.getresponse()
+            results[path] = (resp.status, json.loads(resp.read().decode("utf-8")))
+            conn.close()
+    finally:
+        store.set_state_dir(old)
+        httpd.shutdown()
+        httpd.server_close()
+    for path, (code, data) in results.items():
+        assert code == 400, (path, code, data)
+        assert "账本" in data["error"], data
+    return "预览与执行都被拦，错误里写明两边不是同一份账本"
 
 
 # ---------------------------------------------------------------------------
