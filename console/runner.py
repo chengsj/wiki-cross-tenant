@@ -704,8 +704,13 @@ def prune_preview(state_dir=""):
             except json.JSONDecodeError:
                 payload = None
     if payload is None:
+        # 什么线索都不给的话，前端只能显示「预览失败：」——排不了。
+        # 带上退出码与两路输出的字节数，至少能区分「没输出」和「输出被截断了」。
         tail = (proc.stdout or proc.stderr or "").strip().splitlines()[-3:]
-        return None, "预览失败：" + " / ".join(tail)[:300]
+        detail = " / ".join(tail)[:300] or f"（子进程无输出，退出码 {proc.returncode}）"
+        return None, (f"预览失败：{detail}"
+                      f"［退出码 {proc.returncode}，stdout {len(proc.stdout or '')} 字节，"
+                      f"stderr {len(proc.stderr or '')} 字节］")
     payload["cmd"] = _display(argv)
     return payload, ""
 

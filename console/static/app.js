@@ -1031,6 +1031,16 @@
   function scopeText(job) {
     if (!job || !job.scope) return '';
     if (job.scope === 'all') return '本次按<strong>整个知识库</strong>同步（忽略勾选）。';
+    if (job.scope === 'prune') {
+      return '本次<strong>清理范围外副本</strong>：只动目标端，把顶层节点移进 '
+        + '<span class="mono">_迁移回收站</span>（源端不动）。';
+    }
+    if (job.scope === 'retry') {
+      var one = (job.roots || [])[0] || '';
+      return '本次<strong>只重试这一篇</strong>'
+        + (one ? '（<span class="mono">' + esc(one) + '</span>）' : '')
+        + '：其它节点本轮不扫描，不会被判删除。';
+    }
     var n = (job.roots || []).length;
     return '本次按<strong>勾选范围</strong>同步：折叠后 ' + n + ' 个起点'
       + '（清单写在 <span class="mono">state/run-roots.txt</span>，可复制到终端复现）。';
@@ -1204,6 +1214,14 @@
     running: '进行中', succeeded: '已完成', failed: '失败', stopped: '已中止'
   };
 
+  // 运行的 scope → 范围列的文案。新增 scope 要同步加在这里
+  var SCOPE_LABEL = {
+    all: '整库',
+    selected: '勾选',
+    retry: '单篇重试',
+    prune: '清理范围外'
+  };
+
   function fmtStamp(s) {
     // "2026-12-03T15:14:09" → "12-03 15:14"（年份对排查没帮助，月份日期才要）
     if (!s || s.length < 16) return s || '—';
@@ -1240,11 +1258,14 @@
     var cls = st === 'succeeded' ? 'ok'
       : st === 'failed' ? 'err'
         : st === 'running' ? 'live' : 'warn';
-    var scope = r.scope === 'all'
-      ? '整库'
-      : (r.scope === 'selected'
-        ? (r.roots_count ? '勾选 · ' + r.roots_count + ' 起点' : '勾选 · 0 起点')
-        : '未记录');           // 早期版本的记录没有 scope 字段
+    var scope = SCOPE_LABEL[r.scope];
+    if (scope === undefined) {
+      // 早期版本的记录没有 scope 字段；新加 scope 类型时必须在这里登记，
+      // 否则会显示成「未记录」（那就是把「我不认识」当成「没记录」）
+      scope = r.scope ? r.scope : '未记录';
+    } else if (r.scope === 'selected') {
+      scope = r.roots_count ? '勾选 · ' + r.roots_count + ' 起点' : '勾选 · 0 起点';
+    }
     if (r.demo) scope += ' · 演示';
     var h = '<div class="runs-row" data-id="' + esc(r.id) + '">';
     h += '<span class="c-time">' + esc(fmtStamp(r.started_at)) + '</span>';
@@ -1253,9 +1274,14 @@
       + esc(RUN_STATUS[st] || st || '?') + '</span>'
       + (r.exit_code !== null && r.exit_code !== undefined && st !== 'running'
         ? ' <span class="muted">rc=' + r.exit_code + '</span>' : '') + '</span>';
-    h += '<span class="c-stat">' + (c.ok || 0)
-      + ' <i class="muted">/</i> ' + (c.changed || 0)
-      + ' <i class="muted">/</i> ' + (c.failed || 0) + '</span>';
+    // 清理不算「复制/更新/失败」，用同一组三列显示只会是 0·0·0，看着像没干活
+    h += '<span class="c-stat">'
+      + (r.scope === 'prune'
+        ? '<span class="muted">回收</span> ' + (c.deleted || 0)
+        : (c.ok || 0)
+          + ' <i class="muted">/</i> ' + (c.changed || 0)
+          + ' <i class="muted">/</i> ' + (c.failed || 0))
+      + '</span>';
     h += '<span class="c-dur">' + esc(fmtDur(r.elapsed_sec)) + '</span>';
     h += '<span class="c-act">'
       + (r.has_log

@@ -877,6 +877,34 @@ def test_http_prune_run():
         store.set_state_dir(os.path.join(ROOT, "state"))
 
 
+@check("接口层：先跑一次同步、再清理预览，两步不能互相干扰")
+def test_http_prune_after_run():
+    """真实顺序就是「先同步、发现清多了、再清理」。
+
+    这里固定住两件事：跑完的 job 不该把 _CURRENT 卡住（否则清理报 409），
+    跑完留下的 state/run-roots.txt 也不该让预览读错范围。
+    """
+    reset()
+    use_demo_state()
+    try:
+        save_accounts(acc("src", "source", "S1"), acc("tgt", "target", "T1"))
+        tok = _SRV.get("token") or http("GET", "/api/run")[1].get("token")
+        code, p = http("POST", "/api/run/start", token=tok, body={"scope": "selected"})
+        assert code == 200, (code, p)
+        t0 = time.time()
+        while time.time() - t0 < 40:
+            j = runner.current()
+            if not j or not j.alive():
+                break
+            time.sleep(0.1)
+        code, pv = http("GET", "/api/tree/prune/preview", token=tok)
+        assert code == 200 and pv["ok"], (code, pv)
+        assert pv["outside"] >= 1, pv
+        return f"同步结束后预览仍可用（范围外 {pv['outside']} 个）"
+    finally:
+        store.set_state_dir(os.path.join(ROOT, "state"))
+
+
 @check("接口层：prune 也受「事实目录必须是 state/」守卫（非演示服务）")
 def test_http_prune_state_dir_guard():
     reset()

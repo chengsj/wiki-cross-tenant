@@ -398,6 +398,19 @@ def test_index_token():
     code2, html2 = http("GET", "/?t=bogus")
     assert code2 == 200
     assert "content=\"\"" in html2 or 'content=""' in html2, "无效令牌应注入空串"
+
+
+@check("版本号单一来源：页脚渲染出的就是 server.VERSION")
+def test_version_single_source():
+    start_server()
+    code, html = http("GET", f"/?t={_SRV['token']}")
+    assert code == 200, code
+    assert "{{CONSOLE_VERSION}}" not in html, "占位符没被替换"
+    assert f"v{server.VERSION}" in html, f"页脚没有 v{server.VERSION}"
+    # /api/run 也带上，排查时 curl 一下就知道对方跑的是哪个版本
+    code2, data = http("GET", "/api/run", token=_SRV["token"])
+    assert code2 == 200 and data.get("version") == server.VERSION, (code2, data)
+    return f"v{server.VERSION}（页面 + 接口一致）"
     return "有效注入 / 无效置空"
 
 

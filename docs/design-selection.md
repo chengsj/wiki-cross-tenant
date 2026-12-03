@@ -1,7 +1,8 @@
 # 按选择同步（目录 / 文件级）· 设计方案
 
-> 状态：**范围选择已落地到 P2 页面**（`console/store.py` + 页面 2，勾选写进 `state/nodes.json`）；
-> 还差最后一根线——把勾选集翻译成 `share-copy.py --source-roots`，与 P3 执行入口一起做。
+> 状态：**已全部落地（v1.0）**——勾选写在 `state/nodes.json`，折叠后经
+> `--source-roots @state/run-roots.txt` 交给 `share-copy.py`，跳过经 `--exclude-nodes` 传递；
+> 范围外的旧副本由 `share-copy.py prune` 显式清理。
 > 关联：`docs/design-console.md`（控制台方案）；本文只讨论**同步范围**这一件事
 
 ---
@@ -406,10 +407,12 @@ PASS  整个子树被删：父被判删除后，子节点跟着走（顶层收�
 | 三态判定 + 多起点 BFS + 护栏修正 | ✅ `cf8a76c` |
 | 祖先链补齐（`--ancestors copy\|flat`） | ✅ `19cb28a` |
 | `explicit` 模式（`--only-nodes`） | ⬜ 未做（对叶子文件而言 `--source-roots` 行为已等价，优先级低） |
-| `selection.json` 持久化 | ⬜ 未做 |
-| `prune --out-of-scope` | ⬜ 未做 |
-| 控制台目录页勾选 | ⬜ 未做（属于控制台 P2） |
+| `selection.json` 持久化 | ✅ 由 `nodes.json` 的 `selected` 字段承担（勾选只改视图，不动 `mapping.json`） |
+| `prune --out-of-scope` | ✅ 实现为 `share-copy.py prune`（用 `--source-roots` 表达范围，默认不动目标端，`--yes` 才移进 `_迁移回收站`） |
+| 控制台目录页勾选 | ✅ 控制台 P2（`d87239c`） |
+
+测试 27 条全过（`python tests/test_scope.py`，含 prune 的 5 条）。
 
 祖先链的实现要点：`collect_ancestors()` 带 cache 与 `max_depth=20`，成环不死循环；只补「不在本轮扫描结果、也不在 mapping 里」的祖先；祖先以 `depth=0` 插到最前，靠稳定排序保证先于孩子被 copy。`--ancestors flat` 保留旧的「挂到 target_root」行为。
 
-测试 17 条全过（`python tests/test_scope.py`）。
+测试 27 条全过（`python tests/test_scope.py`）。

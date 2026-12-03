@@ -37,6 +37,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(ROOT, "console", "static")
 LOG_DIR = os.path.join(ROOT, "console", "logs")
 
+# 版本只在这里定义一次：页脚、Server 头、/api/meta 都取它，避免三处各写一个数
+VERSION = "1.0"
+
 MAX_BODY = 256 * 1024          # 表单最多 256KB，超过直接断
 _REQUEST_ID = 0
 
@@ -90,7 +93,7 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-]{8,128}$")
 
 
 class ConsoleHandler(BaseHTTPRequestHandler):
-    server_version = "wiki-console/0.1"
+    server_version = "wiki-console/" + VERSION
     sys_version = ""
     protocol_version = "HTTP/1.1"
 
@@ -261,6 +264,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._err(500, f"读取页面失败：{e}")
             return
         html = html.replace("{{CONSOLE_TOKEN_BOOTSTRAP}}", token if valid else "")
+        html = html.replace("{{CONSOLE_VERSION}}", VERSION)
         self._send(200, html, "text/html; charset=utf-8",
                    extra={
                        "Referrer-Policy": "no-referrer",
@@ -647,7 +651,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             since_n = max(0, int(since))
         except ValueError:
             since_n = 0
-        self._json(200, runner.state(since=since_n, demo=self._demo))
+        data = runner.state(since=since_n, demo=self._demo)
+        data["version"] = VERSION          # 排查时先问「哪个版本」，接口里带上省事
+        self._json(200, data)
 
     def _run_ready(self):
         ready = runner.readiness(demo=self._demo)

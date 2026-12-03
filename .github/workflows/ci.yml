@@ -33,4 +33,11 @@ jobs:
           flake8 --max-line-length=120 --ignore=E203,W503 --exclude=.git,__pycache__ . || true
 
       - name: Test
-        run: python -m pytest -q --disable-warnings || true
+        # 测试是纯标准库的独立脚本（不依赖 pytest，各自 main() 跑完整套），
+        # 所以直接逐个跑；任一脚本失败就让 CI 红，不吞结果。
+        run: |
+          set -e
+          for f in tests/test_*.py; do
+            echo "== $f"
+            python "$f"
+          done

@@ -242,7 +242,7 @@
           <span>开始时间</span>
           <span>范围</span>
           <span>结果</span>
-          <span>复制 / 更新 / 失败</span>
+          <span title="清理行这一列显示回收数">复制 / 更新 / 失败</span>
           <span>耗时</span>
           <span class="c-act">操作</span>
         </div>
@@ -253,8 +253,9 @@
       </section>
 
       <p class="muted tree-legend">
-        历史只读：日志与摘要都是运行时写下的，这里的「复制 / 更新 / 失败」取自那次运行的
-        结束统计行。节点当前状态以「目录」页为准 —— 两者对不上时，通常说明源端在那之后又改过。
+        历史只读：日志与摘要都是运行时写下的，计数取自那次运行的结束统计行
+        （清理行显示「回收」数）。节点当前状态以「目录」页为准 ——
+        两者对不上时，通常说明源端在那之后又改过。
       </p>
     </section>
 
@@ -264,6 +265,8 @@
       <span>只监听 127.0.0.1</span>
       <span class="sep">·</span>
       <span>迁移逻辑复用 share-copy.py</span>
+      <span class="sep">·</span>
+      <span class="mono">v{{CONSOLE_VERSION}}</span>
     </footer>
 
   </div>

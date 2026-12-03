@@ -9,6 +9,24 @@
 
 操作时需要用**两个浏览器**（或一个浏览器的正常模式 + 无痕模式）分别登录源端和目标端。
 
+## 两种用法
+
+| 方式 | 适合 | 入口 |
+|---|---|---|
+| **本地控制台**（推荐） | 日常增量同步、看目录状态、勾选范围、失败重试 | `python sync-console.py` → 见 [docs/console-usage.md](docs/console-usage.md) |
+| 命令行 | 首次全量、脚本化/计划任务、排查问题 | `python share-copy.py run ...`（本文下半部分） |
+
+控制台不重写迁移逻辑：界面上每个动作都对应一条命令，命令也都能单独跑。
+两种方式共用同一份 `state/`，所以「界面上跑一半、终端接着跑」是安全的。
+
+## 环境要求
+
+| 依赖 | 版本 | 说明 |
+|---|---|---|
+| Python | 3.9+ | 只用标准库，**不需要** `pip install` 任何东西 |
+| lark-cli | 仓库 README 指引的版本以上 | `lark-cli --help` 能跑即可；可用 `LARK_CLI` 环境变量指定路径 |
+| 操作系统 | Windows 10+/macOS/Linux | Windows 下 `.cmd`/`node` 路径已处理；控制台只监听回环地址 |
+
 ## 前置准备
 
 跨租户迁移需要源/目标两个租户各有一个**自建应用** + **足够的 user 身份 scope**。漏一项就跑不通，按下面 1-8 步依次完成。
@@ -221,12 +239,18 @@ python3 preflight.py \
 | `--source-space`     | 源端知识库 space id              | 第 7 步从 URL 获取            |
 | `--target-space`     | 目标端知识库 space id             | 第 7 步从 URL 获取            |
 | `--source-root`      | 源端要迁移的根节点 node\_token（可选）   | URL 里 `/wiki/` 后面的字符串    |
+| `--source-roots`     | 多个起点：`a,b,c` 或 `@文件`（一行一个）   | 控制台按勾选生成；也可手写清单文件 |
+| `--exclude-nodes`    | 排除清单：`a,b,c` 或 `@文件`（扫到了也跳过） | 控制台按「跳过」生成 |
 | `--target-root`      | 目标端要挂载到的父节点 node\_token（可选） | URL 里 `/wiki/` 后面的字符串    |
 | `--source-domain`    | 源端飞书域名                      | 浏览器地址栏，如 `xxx.feishu.cn` |
 | `--target-domain`    | 目标端飞书域名                     | 浏览器地址栏，如 `yyy.feishu.cn` |
 | `--target-member-id` | 目标用户在源端的 open\_id           | 第 7 步对比获取                |
 
 > **`--source-root`** **不传** = 迁移整个源知识库的所有文档。传了 = 只迁移该节点及其子树。
+> **`--source-roots`** 是它的复数版（多起点），与 `--source-root` **不能同时用**；
+> 起点多时写成文件用 `@文件` 传，避免超过 Windows 的 32k 命令行上限。
+> **`--exclude-nodes`** 与范围正交：勾了目录、但其中某几篇不想迁，就用它摘出来
+> （被排除的节点不会被判成「源端已删除」，也不会回收目标端副本）。
 > **`--target-root`** **不传** = 复制到目标知识库的顶层。传了 = 复制到该节点下面。
 
 ### 开始迁移
@@ -309,19 +333,71 @@ open state/report.html
 python3 share-copy.py cleanup
 ```
 
+**7) 清理「范围外」的副本（改小同步范围之后才需要）**
+
+`run` 只处理范围内的节点，范围外的一律不动——所以改小范围后，目标端会留下
+一批不再维护的旧副本。它们不会自己消失，需要显式清理：
+
+```bash
+# 先预览：只列清单，目标端零改动
+python3 share-copy.py prune \
+  --source-profile seewo --target-profile xupt \
+  --source-space <源端space_id> --target-space <目标端space_id> \
+  --source-roots @state/run-roots.txt --dry-run --json
+
+# 确认后执行：把顶层节点移进目标端的 _迁移回收站（可手动恢复）
+python3 share-copy.py prune \
+  --source-profile seewo --target-profile xupt \
+  --source-space <源端space_id> --target-space <目标端space_id> \
+  --source-roots @state/run-roots.txt --yes
+```
+
+> `--dry-run` 与 `--yes` 互斥；**两个都不给会直接报错退出（退出码 2）**，
+> 不会「默认当预览」——参数拼错却静默不动手，比报错更危险。
+> 不传 `--source-roots` 表示整库范围，此时没有「范围外」，于是什么都不做。
+
 ## state 目录
 
 - `mapping.json`         —— 全部映射 + 失败明细，**断点续传和增量同步依赖此文件**
-- `source-tree.json`     —— BFS 缓存
+- `source-tree.json`     —— BFS 缓存（源端快照）
+- `nodes.json`           —— 控制台派生视图：节点状态 + 勾选/跳过（可删，会自动重算）
+- `run-roots.txt`        —— 这一轮传给脚本的起点清单（控制台生成，每轮覆盖）
+- `run-excludes.txt`     —— 这一轮的排除清单（控制台按「跳过」生成）
 - `mentions-report.json` —— 链接改写统计
 - `comments-report.json` —— 评论迁移统计
 - `report.html`          —— 汇总报告
 
-## Output Files
+> `source-tree.json` / `mapping.json` 是**事实**，`nodes.json` 是**视图**。
+> 删 `nodes.json` 只丢勾选（会重算），删 `mapping.json` 会让下次同步当成首扫、
+> 在目标端产生第二份副本——要备份就备份前两个。
 
-The tool writes the following under the run directory:
+## 常见错误码
 
-- migration-summary.json - per-space migration counts and failures
-- mentions-report.json - cross-tenant link rewrites applied
-- eport.html - browsable HTML summary of the run
+跑的过程中会看到 `[code] message` 形式的报错，按码查：
+
+| 码 | 含义 | 怎么办 |
+|---|---|---|
+| `1063002` | 目标租户不允许外部分享 | 开放平台把「外部协作」打开，或让管理员放开 |
+| `1254002` | 多维表格还没就绪（复制刚完成时常见） | 脚本会自动重试；持续出现就单独重跑这一篇 |
+| `99991400` / `429` | 调用被限流 | 脚本按指数退避重试；频繁撞就把并发/频率降下来 |
+| `99991679` | 无权限（scope 缺失或未发版） | 控制台账号页看权限明细，补齐后重新发版 |
+| `131002` | 节点不存在或已删除 | 刷新目录页；若在源端确实删了，下次同步会判删除 |
+| `docs:permission.member:create` 相关 | 加协作者失败（没互为外部联系人） | 按 README 第 5 步双向加联系人 |
+
+## 测试
+
+```bash
+python tests/test_console.py   # 24 条：安全边界、secret 不外泄
+python tests/test_store.py     # 16 条：状态派生
+python tests/test_scope.py     # 27 条：范围判定、排除清单、prune
+python tests/test_tree.py      # 27 条：目录页与勾选接口
+python tests/test_run.py       # 37 条：argv 口径、单飞、日志、历史、重试、prune
+```
+
+全部是纯标准库、不联网、不碰真实 `state/`（构造数据写到临时目录）。
+一条命令跑完：
+
+```bash
+for f in tests/test_*.py; do python "$f" || exit 1; done
+```
 
